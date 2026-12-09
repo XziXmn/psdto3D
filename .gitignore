@@ -21,7 +21,7 @@ _analysis/
 
 # Ignore messy intermediate experimental outputs in _work, keep only official delivery
 _work/*
-!_work/交付_26.1.3/
+!_work/psdto3D_26.1.3/
 !_work/psdto3D_26.1.3_绿色免狗版_2026.12.09.zip
 
 # OS & Editor
