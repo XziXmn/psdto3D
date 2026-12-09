@@ -32,3 +32,9 @@ Thumbs.db
 
 # Build artifacts in cmykdrop
 cmykdrop/*.o
+
+# Local-only hardware / driver tooling and experimental leftovers
+dongle/
+usbipd/
+usbkey_drv/
+*.ref99
