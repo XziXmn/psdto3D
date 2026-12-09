@@ -43,7 +43,8 @@ def psd_head(path):
 
 def convert(src, dst, psd, author='', newline='\r\n'):
     raw = io.open(src, 'rb').read().decode('gbk', errors='replace')
-    lines = raw.split('\r\n')
+    # 换行与 C 端保持一致：有 CRLF 就严格按 CRLF 切，完全不碰孤立 \r
+    lines = raw.split('\r\n') if '\r\n' in raw else raw.split('\n')
     if len(lines) < 7:
         raise SystemExit('源文件行数不足，可能不是 99 工程')
     tag = lines[2].split(' ')[0]

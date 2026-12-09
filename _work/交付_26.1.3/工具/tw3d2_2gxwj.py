@@ -9,7 +9,9 @@ import sys
 
 def main():
     src, dst = sys.argv[1], sys.argv[2]
-    lines = open(src, 'rb').read().decode('gbk', errors='replace').split('\r\n')
+    lines = open(src, 'rb').read().decode('gbk', errors='replace')
+    # 换行与 C 端保持一致：有 CRLF 就严格按 CRLF 切，完全不碰孤立 \r
+    lines = lines.split('\r\n') if '\r\n' in lines else lines.split('\n')
     out = []
     out.append(lines[0])                                    # 路径
     out.append(lines[1])                                    # LPI/Angles/X/Depth

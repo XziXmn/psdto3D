@@ -20,6 +20,25 @@ static void log_preview_probe(void);
 static int cfg_on(const char *key, int def, const char *marker);
 static int psd_find_tempdir(char *out);
 static int cfg_val(const char *key, int def);
+static int ends_with_i(const char *s, const char *suffix);
+static int rt_temp_path(const char *leaf, char *out, int outsz);
+
+/* 前置声明：退出清理与主窗体定位在多个阶段被调用，定义放在后面 */
+static void cleanup_on_exit(const char *why);
+static void cleanup_dead_rt_temp(void);
+typedef void (WINAPI *PF_ExitProcess_)(UINT);
+static PF_ExitProcess_ o_exit_process;
+static void WINAPI e_exit_process(UINT code);
+static void clear_alias_state(void);
+static HWND find_own_main_window(void);
+static int read_exe_tempdir(char *out, int outsz);
+static int is_ok3d_cache_dir(const char *dir);
+static int match_alias_derived_path(const char *name, char *real, int realsz);
+static int restore_ofn_from_alias(void *p);
+static void fix_saved_tw3d2_line1(const char *path);
+static void trim_path_line(char *s);
+static void path_squeeze(const char *in, char *out, int outsz);
+static void track_prj_handle(HANDLE h, const char *path);
 
 #define RVA_CREATEFILE_A   0x1242BC
 #define RVA_CREATEFILE_A2  0x1244AC
@@ -60,8 +79,27 @@ typedef BOOL (WINAPI *PF_SetFilePointer)(HANDLE, LONG, PLONG, DWORD);
 typedef DWORD (WINAPI *PF_SetFilePointer2)(HANDLE, LONG, PLONG, DWORD);
 typedef DWORD (WINAPI *PF_SetFilePointer_)(HANDLE, LONG, PLONG, DWORD);
 typedef DWORD (WINAPI *PF_GetFileSize_)(HANDLE, LPDWORD);
+typedef DWORD (WINAPI *PF_GetFileAttributesA)(LPCSTR);
+typedef HANDLE (WINAPI *PF_FindFirstFileA)(LPCSTR, LPWIN32_FIND_DATAA);
+typedef BOOL (WINAPI *PF_CreateDirectoryA)(LPCSTR, LPSECURITY_ATTRIBUTES);
+typedef HMODULE (WINAPI *PF_LoadLibraryA)(LPCSTR);
+typedef HMODULE (WINAPI *PF_LoadLibraryExA)(LPCSTR, HANDLE, DWORD);
 
 static PF_CreateFileA     o_cfa;
+static PF_GetFileAttributesA o_gfaa;
+static PF_FindFirstFileA  o_ffa;
+static PF_CreateDirectoryA o_cda;
+static PF_LoadLibraryA    o_lla;
+static PF_LoadLibraryExA  o_llea;
+
+/* 本仿真器自身模块句柄，所有 IAT 挂钩都必须跳过，否则会自我递归 */
+static HMODULE g_self_mod;
+/* 已按模块登记过的同步挂钩表（LoadLibrary 返回瞬间挂钩，防重复） */
+static HMODULE g_hooked_mods[64];
+static int     g_nhooked_mods;
+/* 幂等标志：同步 LoadLibrary 钩子与轮询线程共用，必须提前声明 */
+static volatile LONG g_zu06_patched;
+static volatile LONG g_real_patched;
 
 static void * (WINAPI *o_gpa)(HMODULE, LPCSTR);
 static PF_DeviceIoControl o_dio;
@@ -70,15 +108,19 @@ static PF_WriteFile       o_wf;
 static PF_SetFilePointer_ o_sfp;
 static PF_GetFileSize_    o_gfs;
 static HANDLE             g_dev = INVALID_HANDLE_VALUE;
-static HANDLE             g_devs[24];
+static HANDLE             g_devs[64];
 static int                g_ndev;
+static int                g_dev_next;
 static int is_dev_handle(HANDLE h)
 {
     int i;
-    for (i = 0; i < g_ndev; i++) if (g_devs[i] == h && h != NULL) return 1;
+    if (h == NULL || h == INVALID_HANDLE_VALUE) return 0;
+    for (i = 0; i < g_ndev; i++) if (g_devs[i] == h) return 1;
     return 0;
 }
 static unsigned char      g_rec[501];
+static unsigned char      g_last_0012_resp[496];
+static int                g_has_0012_resp;
 static unsigned char      g_store[1049088];
 static int                g_store_init;
 static unsigned char      g_501resp[4][501] = {
@@ -93,12 +135,16 @@ static unsigned char      g_501resp[4][501] = {
 };
 static int                g_501idx;
 static unsigned long       g_pos;
-static int                g_rp_idx;
 static unsigned char      g_reply[16];
 static int                g_reply_n;
 static volatile LONG      g_done;
 static char               g_dir[MAX_PATH];
 static char               g_log[MAX_PATH];
+
+/* 运行期临时文件：统一落到 %TEMP%\psdto3d_rt\，按 PID 命名，绝不污染程序根目录 */
+static char               g_rt_dev[MAX_PATH];
+static char               g_rt_gxwj[MAX_PATH];
+static char               g_rt_psdfix[MAX_PATH];
 
 static FILE *LF(void)
 {
@@ -130,10 +176,62 @@ static void note(const char *fmt, ...)
     fclose(f);
 }
 
+/* ===== 原厂三处硬编码路径暗桩 =====
+ * d:\20    -> zu06!readpsd 入口用 GetFileAttributesA 探测，命中即静默退出
+ * 104.ini  -> zu06 用 FindFirstFileA 探测 c:\Program Files\adobe\104.ini，命中则写回计数
+ * d:\27    -> 主程序时间炸弹归零后用 CreateDirectoryA 建目录，失败即抛 EInOutError
+ * 一律整串精确匹配（忽略大小写），绝不做子串匹配，避免误伤用户 D:\20\海报.psd 这类真实路径。
+ */
+static int is_trap_104_ini(const char *n)
+{
+    return (n && lstrcmpiA(n, "c:\\Program Files\\adobe\\104.ini") == 0) ? 1 : 0;
+}
+
+/* 只认本进程的主窗体：双开时绝不拿别的实例的 TForm1 */
+struct find_main_ctx { HWND hwnd; };
+
+static BOOL CALLBACK find_main_cb(HWND w, LPARAM lp)
+{
+    struct find_main_ctx *ctx = (struct find_main_ctx *)lp;
+    DWORD wpid = 0;
+    char cls[32];
+    GetWindowThreadProcessId(w, &wpid);
+    if (wpid != GetCurrentProcessId()) return TRUE;
+    cls[0] = 0;
+    if (!GetClassNameA(w, cls, sizeof(cls))) return TRUE;
+    if (lstrcmpA(cls, "TForm1") != 0) return TRUE;
+    ctx->hwnd = w;
+    return FALSE;
+}
+
+static HWND find_own_main_window(void)
+{
+    struct find_main_ctx ctx;
+    ctx.hwnd = 0;
+    EnumWindows(find_main_cb, (LPARAM)&ctx);
+    return ctx.hwnd;
+}
+
+static int is_trap_d20(const char *n)
+{
+    if (!n) return 0;
+    return (lstrcmpiA(n, "d:\\20") == 0 || lstrcmpiA(n, "d:\\20\\") == 0) ? 1 : 0;
+}
+
+static int is_trap_d27(const char *n)
+{
+    if (!n) return 0;
+    return (lstrcmpiA(n, "d:\\27") == 0 || lstrcmpiA(n, "d:\\27\\") == 0) ? 1 : 0;
+}
+
+static int is_myusbkey_path(const char *n)
+{
+    return (n && strstr(n, "MyUSBKey")) ? 1 : 0;
+}
+
 static int is_dongle_path(const char *n)
 {
     if (!n) return 0;
-    if (strstr(n, "MyUSBKey")) return 1;      /* 驱动通道：故意让它失败，逼程序走 SCSI */
     if (strstr(n, "ven_usbkey") || strstr(n, "usbstor")) return 1;
     return 0;
 }
@@ -308,9 +406,102 @@ static int psd_guard_dialog(const char *path)
 }
 
 
+/* ================= 对外版本标识 =================
+   原厂 EXE 内嵌标题固定为 "Psdto3d 10.1"，无法改写二进制（会破坏校验和），
+   因此在本 DLL 里于运行期改写主窗口标题。
+   以后升版本只改下面两行即可，其余逻辑无需动。 */
+#define EMU_VER_NAME  "psdto3D 26.1.3"
+#define EMU_VER_DATE  "2026.12.09"
+#define EMU_VER_FULL  EMU_VER_NAME " (" EMU_VER_DATE ")"
+
+/* ================= GBK 安全路径工具 =================
+   GBK 里有 118 个合法汉字的第二字节是 0x5C，也就是反斜杠。
+   任何裸字节扫描都可能把一个汉字劈成两半、把后半字节当成路径分隔符。
+   所以下面所有路径分割一律用 CharNextA 按字符步进。 */
+
+/* 忽略大小写的前缀判断 */
+static int name_has_prefix_i(const char *s, const char *p)
+{
+    if (!s || !p) return 0;
+    while (*p) {
+        char a = *s, b = *p;
+        if (!a) return 0;
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return 0;
+        s++; p++;
+    }
+    return 1;
+}
+
+/* 最后一个路径分隔符的字节下标；无分隔符返回 -1 */
+static int path_last_sep(const char *s)
+{
+    int last = -1;
+    const char *p;
+    if (!s) return -1;
+    for (p = s; *p; p = CharNextA(p)) {
+        if (*p == '\\' || *p == '/') last = (int)(p - s);
+    }
+    return last;
+}
+
+static const char *path_basename(const char *s)
+{
+    int i;
+    if (!s) return s;
+    i = path_last_sep(s);
+    return (i < 0) ? s : s + i + 1;
+}
+
+/* 目录部分（含末尾分隔符）；没有分隔符就输出空串 */
+static void path_dirname(const char *s, char *out, int outsz)
+{
+    int i;
+    if (!out || outsz <= 0) return;
+    out[0] = 0;
+    if (!s) return;
+    i = path_last_sep(s);
+    if (i < 0) return;
+    if (i + 1 >= outsz) i = outsz - 2;
+    if (i < 0) return;
+    memcpy(out, s, (size_t)i + 1);
+    out[i + 1] = 0;
+}
+
+/* 文件名主干（去掉最后一个扩展名） */
+static void path_stem_copy(const char *name, char *out, int outsz)
+{
+    int cut;
+    const char *p;
+    if (!out || outsz <= 0) return;
+    out[0] = 0;
+    if (!name) return;
+    cut = (int)lstrlenA(name);
+    for (p = name; *p; p = CharNextA(p)) if (*p == '.') cut = (int)(p - name);
+    if (cut > outsz - 1) cut = outsz - 1;
+    if (cut < 0) cut = 0;
+    memcpy(out, name, (size_t)cut);
+    out[cut] = 0;
+}
+
 /* ================= 非 ASCII 路径兼容 ================= */
-static char g_alias_src[MAX_PATH];      /* 原始（含中文）路径 */
-static char g_alias_dst[MAX_PATH];      /* 我们给程序的 ASCII 别名 */
+static char g_alias_src[MAX_PATH];       /* 原始（含中文）路径 */
+static char g_alias_dst[MAX_PATH];       /* 我们给程序的 ASCII 别名 */
+static char g_alias_src_dir[MAX_PATH];   /* 原始目录（含末尾分隔符） */
+static char g_alias_src_stem[MAX_PATH];  /* 原始文件名主干 */
+static char g_alias_hash_name[MAX_PATH]; /* 别名用的文件名（原名或 ok3d_ascii_<hash>.ext） */
+
+/* 本进程创建过的别名：退出时统一回收，绝不留在缓存目录里 */
+#define MAX_ALIAS_CREATED 16
+static char g_alias_created[MAX_ALIAS_CREATED][MAX_PATH];
+static int  g_nalias_created;
+static volatile LONG g_alias_lock;
+
+/* 当前打开的工程真实路径（Ctrl+S 必须覆盖它，而不是另生一个同名文件） */
+static char g_cur_prj_path[MAX_PATH];
+static char g_open_prj_cand[MAX_PATH];
+static char g_saveas_expect[MAX_PATH];
 
 static int has_non_ascii(const char *s)
 {
@@ -319,80 +510,275 @@ static int has_non_ascii(const char *s)
     return 0;
 }
 
+/* 目录名是不是程序自己的缓存目录 ok3dtemp（忽略大小写、忽略末尾分隔符） */
+static int is_ok3d_cache_dir(const char *dir)
+{
+    char tmp[MAX_PATH];
+    int n;
+    if (!dir || !dir[0]) return 0;
+    lstrcpynA(tmp, dir, MAX_PATH);
+    n = lstrlenA(tmp);
+    while (n > 0 && (tmp[n - 1] == '\\' || tmp[n - 1] == '/')) tmp[--n] = 0;
+    if (n <= 0) return 0;
+    return lstrcmpiA(path_basename(tmp), "ok3dtemp") == 0;
+}
+
+static void alias_register(const char *dst)
+{
+    int i;
+    if (!dst || !dst[0]) return;
+    while (InterlockedExchange(&g_alias_lock, 1)) Sleep(0);
+    for (i = 0; i < g_nalias_created; i++) {
+        if (!lstrcmpiA(g_alias_created[i], dst)) { InterlockedExchange(&g_alias_lock, 0); return; }
+    }
+    if (g_nalias_created < MAX_ALIAS_CREATED) {
+        lstrcpynA(g_alias_created[g_nalias_created], dst, MAX_PATH);
+        g_nalias_created++;
+    }
+    InterlockedExchange(&g_alias_lock, 0);
+}
+
+static void clear_alias_state(void)
+{
+    g_alias_src[0] = 0;
+    g_alias_dst[0] = 0;
+    g_alias_src_dir[0] = 0;
+    g_alias_src_stem[0] = 0;
+    g_alias_hash_name[0] = 0;
+}
+
+/* 别名文件名：名字本身太长才退化成 ok3d_ascii_<hash>.ext */
+static void alias_hash_name(const char *base, char *out, int outsz)
+{
+    const char *dot = 0, *r;
+    unsigned long hash;
+    if (!out || outsz <= 0) return;
+    out[0] = 0;
+    if (!base || !base[0]) return;
+    if (lstrlenA(base) <= 80) { lstrcpynA(out, base, outsz); return; }
+    hash = 2166136261UL;
+    for (r = base; *r; r++) {
+        if (*r == '.') dot = r;
+        hash = (hash ^ (unsigned char)*r) * 16777619UL;
+    }
+    wsprintfA(out, "ok3d_ascii_%08lX%s", hash, dot ? dot : "");
+}
+
+/*
+   别名派生路径还原：
+     C:\ok3dtemp\测试样图.tw3d2      -> <原目录>\测试样图.tw3d2
+     C:\ok3dtemp\测试样图YD.tif      -> <原目录>\测试样图YD.tif
+     C:\ok3dtemp\ok3d_ascii_1A2B.tif  -> <原目录>\<原名>.tif
+   命中返回 1，并把完整真实路径写进 real。
+*/
+static int match_alias_derived_path(const char *name, char *real, int realsz)
+{
+    char dir[MAX_PATH], base[MAX_PATH];
+    char alias_stem[MAX_PATH], src_stem[MAX_PATH];
+    const char *rest;
+
+    if (!name || !name[0] || !real || realsz <= 0) return 0;
+    if (!g_alias_src[0] || !g_alias_src_dir[0] || !g_alias_dst[0]) return 0;
+
+    path_dirname(name, dir, MAX_PATH);
+    if (!dir[0] || !is_ok3d_cache_dir(dir)) return 0;
+
+    lstrcpynA(base, path_basename(name), MAX_PATH);
+    if (!base[0]) return 0;
+
+    /* 以别名文件本身的主干为准：哈希名得到 ok3d_ascii_XXXXXXXX，普通名就是原主干 */
+    path_stem_copy(path_basename(g_alias_dst), alias_stem, MAX_PATH);
+    path_stem_copy(path_basename(g_alias_src), src_stem, MAX_PATH);
+    if (!alias_stem[0]) return 0;
+    if (!name_has_prefix_i(base, alias_stem)) return 0;
+
+    rest = base + lstrlenA(alias_stem);
+    /* 程序只会 ChangeFileExt 追加 .xxx 或 _3D.xxx；另有一种 YD.tif 也走同一条路 */
+    if (*rest && *rest != '.' && *rest != '_' && !name_has_prefix_i(rest, "YD.")) return 0;
+
+    if ((int)lstrlenA(g_alias_src_dir) + lstrlenA(src_stem) + lstrlenA(rest) + 1 > realsz) return 0;
+    wsprintfA(real, "%s%s%s", g_alias_src_dir, src_stem, rest);
+    return 1;
+}
+
+/* 保存框常驻缓冲：lpstrInitialDir / lpstrFile 必须在 dialog 调用期间有效 */
+static char g_ofn_initdir[MAX_PATH];
+static char g_ofn_filename[MAX_PATH];
+
+/*
+   把保存框里继承来的别名路径还原成真实目录 + 纯文件名。
+   Win32 里 lpstrFile 只要带目录就会压过 lpstrInitialDir，
+   所以 file 必须只写文件名。
+*/
+static int restore_ofn_from_alias(void *p)
+{
+    char *file;
+    unsigned maxfile;
+    char real[MAX_PATH];
+    int n;
+    if (!p) return 0;
+    file = *(char **)((char *)p + 0x1C);
+    maxfile = *(unsigned *)((char *)p + 0x20);
+    if (!file || !maxfile || !file[0]) return 0;
+    if (!match_alias_derived_path(file, real, MAX_PATH)) return 0;
+
+    lstrcpynA(g_ofn_filename, path_basename(real), MAX_PATH);
+    lstrcpynA(g_ofn_initdir, g_alias_src_dir, MAX_PATH);
+    /* 非盘符根的目录去掉末尾分隔符，系统框更愿意接受 */
+    n = lstrlenA(g_ofn_initdir);
+    while (n > 3 && (g_ofn_initdir[n - 1] == '\\' || g_ofn_initdir[n - 1] == '/'))
+        g_ofn_initdir[--n] = 0;
+
+    lstrcpynA(file, g_ofn_filename, maxfile);
+    /* Delphi 默认传 lpstrInitialDir == NULL，必须无条件写入，不能判空 */
+    *(const char **)((char *)p + 0x2C) = g_ofn_initdir;
+    note("ofn: 别名还原 -> %s\\%s", g_ofn_initdir, g_ofn_filename);
+    return 1;
+}
+
 static int ascii_alias(const char *src, char *out, int outsz)   /* alias_short_dir */
 {
-    char dir[MAX_PATH], name[MAX_PATH];
-    const char *base = src, *q = src;
-    int len;
+    char src_copy[MAX_PATH];
+    char dir[MAX_PATH], name[MAX_PATH], base[MAX_PATH], stem[MAX_PATH], src_dir[MAX_PATH];
+    int len, dlen, nlen;
+    if (!src || !out || outsz <= 16) return 0;
     if (!cfg_val("ascii_alias", 1)) return 0;
-    if (!src) return 0;
-    len = lstrlenA(src);
-    if (len <= 96) return 0;                     /* 短路径不用动 */
+    lstrcpynA(src_copy, src, MAX_PATH);      /* 允许 src == out，先自留一份 */
+    len = lstrlenA(src_copy);
+    if (len <= 96) return 0;                 /* 短路径不用动 */
+
+    /* 名称、主干、目录先算到局部变量，成功之后才更新全局状态 */
+    lstrcpynA(base, path_basename(src_copy), MAX_PATH);
+    alias_hash_name(base, name, MAX_PATH);
+    path_dirname(src_copy, src_dir, MAX_PATH);
+    path_stem_copy(base, stem, MAX_PATH);
 
     /* 优先使用与源文件同驱动器的 ok3dtemp，以允许快速 CreateHardLink */
-    if (src[1] == ':') {
-        dir[0] = src[0]; dir[1] = ':'; dir[2] = '\\';
+    if (src_copy[1] == ':') {
+        dir[0] = src_copy[0]; dir[1] = ':'; dir[2] = '\\';
         lstrcpyA(dir + 3, "ok3dtemp\\");
         CreateDirectoryA(dir, NULL);
     } else {
         GetTempPathA(MAX_PATH, dir);
     }
-    while (*q) { if (*q == '\\' || *q == '/') base = q + 1; q++; }
-    lstrcpynA(name, base, MAX_PATH);
-    if (lstrlenA(name) > 80) {                   /* 名字本身太长才退化成哈希名 */
-        unsigned long hash = 2166136261UL;
-        const char *dot = 0, *r;
-        for (r = base; *r; r++) { if (*r == '.') dot = r; hash = (hash ^ (unsigned char)*r) * 16777619UL; }
-        wsprintfA(name, "ok3d_ascii_%08lX%s", hash, dot ? dot : "");
-    }
-    lstrcpynA(out, dir, outsz - MAX_PATH / 2);
-    lstrcatA(out, name);
-    if (!lstrcmpiA(out, src)) return 0;
+
+    dlen = lstrlenA(dir);
+    nlen = lstrlenA(name);
+    if (dlen + nlen + 1 > outsz) return 0;
+    lstrcpynA(out, dir, outsz);
+    lstrcpynA(out + dlen, name, outsz - dlen);
+    if (!lstrcmpiA(out, src_copy)) return 0;
+
     DeleteFileA(out);
-    if (!CreateHardLinkA(out, src, 0)) {
-        if (!CopyFileA(src, out, FALSE)) {
-            note("alias: 建立短路径失败 %s -> %s (err=%lu)", src, out, GetLastError());
+    if (!CreateHardLinkA(out, src_copy, 0)) {
+        if (!CopyFileA(src_copy, out, FALSE)) {
+            note("alias: 建立短路径失败 %s -> %s (err=%lu)", src_copy, out, GetLastError());
             return 0;
         }
         note("alias: 复制 -> %s", out);
     } else {
-        note("alias: 硬链接 -> %s（原名 %d 字符路径太长）", out, len);
+        note("alias: 硬链接 -> %s（原名 %d 字符路径太长 %s）", out, len,
+             has_non_ascii(src_copy) ? "含中文" : "全英文");
     }
-    lstrcpynA(g_alias_src, src, MAX_PATH);
+    /* 到此才算真建立成功，现在才覆盖全局状态 */
+    lstrcpynA(g_alias_src_dir, src_dir, MAX_PATH);
+    lstrcpynA(g_alias_hash_name, name, MAX_PATH);
+    lstrcpynA(g_alias_src_stem, stem, MAX_PATH);
+    lstrcpynA(g_alias_src, src_copy, MAX_PATH);
     lstrcpynA(g_alias_dst, out, MAX_PATH);
+    alias_register(out);
     return 1;
+}
+
+/* 工程文件扩展名：这类路径绝不走 ASCII 别名搬家，否则会丢掉原目录 */
+static int is_prj_ext(const char *s)
+{
+    return s && (ends_with_i(s, ".gxwj") || ends_with_i(s, ".tw3d2") || ends_with_i(s, ".tw3d"));
+}
+
+/* 记录用户在打开框里选中的工程/PSD，供 e_cfa 判断保存目标 */
+static void note_open_pick(void *p, const char *picked)
+{
+    const char *title = 0;
+    if (!picked || !picked[0]) return;
+
+    if (ends_with_i(picked, ".tw3d2") || ends_with_i(picked, ".tw3d")) {
+        if (p) title = *(const char **)((char *)p + 0x30);      /* lpstrTitle */
+        /* 导入设置 / 默认设置框里也会出现工程名，绝不能当“打开工程” */
+        if (title && title[0] && strstr(title, "setting")) return;
+        lstrcpynA(g_open_prj_cand, picked, MAX_PATH);
+        g_saveas_expect[0] = 0;
+        note("ofn: 记下待打开工程 %s", picked);
+        return;
+    }
+    if (ends_with_i(picked, ".gxwj")) {
+        g_cur_prj_path[0] = 0;
+        g_open_prj_cand[0] = 0;
+        g_saveas_expect[0] = 0;
+        return;
+    }
+    if (ends_with_i(picked, ".psd")) {
+        g_cur_prj_path[0] = 0;
+        g_open_prj_cand[0] = 0;
+        g_saveas_expect[0] = 0;
+    }
 }
 
 static BOOL WINAPI e_gofna(void *p)
 {
+    char *file = 0;
+    unsigned maxfile = 0;
+
+    if (p) {
+        file = *(char **)((char *)p + 0x1C);
+        maxfile = *(unsigned *)((char *)p + 0x20);
+    }
     if (p && cfg_on("gxwj", 1, "_gxwj.txt")) gxwj_patch_filter(p);
     if (capture_mode() && o_gofna) return ((BOOL (WINAPI *)(void *))o_gofna)(p);
-    char *file = *(char **)((char *)p + 0x1C);
-    unsigned maxfile = *(unsigned *)((char *)p + 0x20);
+
+    /* 打开框绝不把 ok3dtemp 暴露给用户 */
+    restore_ofn_from_alias(p);
+
     if (g_iopen < g_nopen) {
-        if (file && maxfile) lstrcpynA(file, g_opens[g_iopen], maxfile);
-        if (file && maxfile && ascii_alias(g_opens[g_iopen], file, (int)maxfile)) {
-            note("ascii_alias: 队列路径换成 %s", file);
+        const char *want = g_opens[g_iopen];
+        int aliased = 0;
+        if (file && maxfile) lstrcpynA(file, want, maxfile);
+        if (file && maxfile) {
+            note_open_pick(p, want);
+            if (!is_prj_ext(want) && cfg_val("ascii_alias", 1) && lstrlenA(want) > 96) {
+                if (ascii_alias(want, file, (int)maxfile)) {
+                    aliased = 1;
+                    note("ascii_alias: 队列路径换成 %s", file);
+                }
+            }
+            if (!aliased && ends_with_i(want, ".psd")) clear_alias_state();
         }
-        if (psd_guard_dialog(g_opens[g_iopen])) {
+        if (psd_guard_dialog(want)) {
             g_iopen++;
             if (g_iopen >= g_nopen) g_iopen = g_nopen - 1;
             return FALSE;
         }
-        note("EMU gofn -> %s", g_opens[g_iopen]);
+        note("EMU gofn -> %s", want);
         g_iopen++;
         if (g_iopen >= g_nopen) g_iopen = g_nopen - 1;   /* repeat last */
         return TRUE;
     }
     note("EMU gofn exhausted");
     if (o_gofna) {
-        if (p) *(DWORD *)((char *)p + 0x34) |= 0x00000008; /* OFN_NOCHANGEDIR */
-        BOOL ok = ((BOOL (WINAPI *)(void *))o_gofna)(p);
-        if (ok && file && psd_guard_dialog(file)) return FALSE;
-        if (ok && file && maxfile && has_non_ascii(file)) {
-            char alias[MAX_PATH];
-            if (ascii_alias(file, alias, MAX_PATH))
-                lstrcpynA(file, alias, maxfile);
+        BOOL ok;
+        if (p) *(DWORD *)((char *)p + 0x34) |= 0x00000008;  /* OFN_NOCHANGEDIR */
+        ok = ((BOOL (WINAPI *)(void *))o_gofna)(p);
+        if (ok && file && maxfile) {
+            int aliased = 0;
+            if (psd_guard_dialog(file)) return FALSE;
+            note_open_pick(p, file);
+            if (!is_prj_ext(file) && cfg_val("ascii_alias", 1) && lstrlenA(file) > 96) {
+                if (ascii_alias(file, file, (int)maxfile)) {
+                    aliased = 1;
+                    note("ascii_alias: 真实框路径换成 %s", file);
+                }
+            }
+            if (!aliased && ends_with_i(file, ".psd")) clear_alias_state();
         }
         return ok;
     }
@@ -402,11 +788,64 @@ static BOOL WINAPI e_gofna(void *p)
 /* ================= PSD 组装器（程序只写 3KB 骨架，这里补成完整 PSD） ================= */
 static char g_psd_target[MAX_PATH];
 
+/* 主程序真实工作目录：全局 [0x523234] 存的是 AnsiString 指针。
+   我们只取它的盘符，再拼 ok3dtemp，这样既不会读偏也不会跟原厂 D/E 优先顺序打架。 */
+static int read_exe_tempdir(char *out, int outsz)
+{
+    const char *p;
+    int n;
+    if (!out || outsz <= 8) return 0;
+    out[0] = 0;
+    if (IsBadReadPtr((void *)0x00523234, 4)) return 0;
+    p = *(const char *const *)0x00523234;
+    if (!p || IsBadReadPtr(p, 2) || !p[0]) return 0;
+    if (!((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) || p[1] != ':') return 0;
+    n = lstrlenA(p);
+    if (n <= 0 || n >= MAX_PATH) return 0;
+    lstrcpynA(out, p, outsz);
+    n = lstrlenA(out);
+    if (n > 0 && out[n - 1] != '\\' && out[n - 1] != '/') {
+        if (n + 1 >= outsz) return 0;
+        out[n] = '\\';
+        out[n + 1] = 0;
+    }
+    return 1;
+}
+
+/* 按原厂偏好顺序找带切片的缓存目录：程序自己所在盘 → D → E → C → F..Z */
 static int psd_find_tempdir(char *out)
 {
     static const char *tmpl = ":\\ok3dtemp\\vwd001.gjs";
+    char probe[MAX_PATH], realdir[MAX_PATH];
     int d;
-    char probe[MAX_PATH];
+    if (!out) return 0;
+
+    /* 1) 程序真实工作目录所在的盘（D 盘安装时别再错认成 C） */
+    if (read_exe_tempdir(realdir, MAX_PATH) && realdir[1] == ':') {
+        lstrcpyA(probe, "X");
+        probe[0] = realdir[0];
+        lstrcpyA(probe + 1, tmpl);
+        if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+            lstrcpyA(out, "X:\\ok3dtemp\\");
+            out[0] = realdir[0];
+            return 1;
+        }
+    }
+    /* 2) 原厂顺序：D、E，再 C，最后扫剩下的盘 */
+    {
+        static const char order[] = "DEC";
+        int k;
+        for (k = 0; order[k]; k++) {
+            d = order[k];
+            probe[0] = (char)d;
+            lstrcpyA(probe + 1, tmpl);
+            if (GetFileAttributesA(probe) != INVALID_FILE_ATTRIBUTES) {
+                lstrcpyA(out, "X:\\ok3dtemp\\");
+                out[0] = (char)d;
+                return 1;
+            }
+        }
+    }
     for (d = 'C'; d <= 'Z'; d++) {
         probe[0] = (char)d;
         lstrcpyA(probe + 1, tmpl);          /* tmpl 以冒号开头 */
@@ -427,8 +866,10 @@ static int psd_read_vwd(const char *dir, int idx, int w, int h, int *spp_out, un
     DWORD fsz = 0;
     unsigned long off = 332;
     int spp = (spp_out && *spp_out >= 3 && *spp_out <= 4) ? *spp_out : 3;
-    unsigned long plane = (unsigned long)w * h;
+    unsigned long long plane64 = (w > 0 && h > 0) ? (unsigned long long)(unsigned)w * (unsigned long long)(unsigned)h : 0ULL;
+    unsigned long long n64;
 
+    if (plane64 == 0ULL || plane64 > 0x3FFFFFFFULL) return 0;
     wsprintfA(path, "%svwd%03d.gjs", dir, idx);
     fh = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
     if (fh == INVALID_HANDLE_VALUE) {
@@ -439,23 +880,25 @@ static int psd_read_vwd(const char *dir, int idx, int w, int h, int *spp_out, un
     fsz = GetFileSize(fh, 0);
     if (fsz == INVALID_FILE_SIZE || fsz < 1000) { CloseHandle(fh); return 0; }
 
-    if (plane > 0) {
-        if (fsz >= plane * 4 && (fsz - plane * 4) <= 2048) {
-            spp = 4;
-            off = fsz - plane * 4;
-        } else if (fsz >= plane * 3 && (fsz - plane * 3) <= 2048) {
-            spp = 3;
-            off = fsz - plane * 3;
-        }
+    if ((unsigned long long)fsz >= plane64 * 4ULL && ((unsigned long long)fsz - plane64 * 4ULL) <= 2048ULL) {
+        spp = 4;
+        off = (unsigned long)((unsigned long long)fsz - plane64 * 4ULL);
+    } else if ((unsigned long long)fsz >= plane64 * 3ULL && ((unsigned long long)fsz - plane64 * 3ULL) <= 2048ULL) {
+        spp = 3;
+        off = (unsigned long)((unsigned long long)fsz - plane64 * 3ULL);
     }
     if (spp_out) *spp_out = spp;
 
-    unsigned long n = plane * spp;
-    SetFilePointer(fh, off, 0, FILE_BEGIN);
-    *pix = (unsigned char *)VirtualAlloc(0, n, MEM_COMMIT, PAGE_READWRITE);
-    if (!*pix) { CloseHandle(fh); return 0; }
-    if (!ReadFile(fh, *pix, n, &got, 0) || got != n) {
-        CloseHandle(fh); VirtualFree(*pix, 0, MEM_RELEASE); *pix = 0; return 0;
+    n64 = plane64 * (unsigned long long)spp;
+    if (n64 > 0x7FFFFFFFULL) { CloseHandle(fh); return 0; }
+    {
+        unsigned long n = (unsigned long)n64;
+        SetFilePointer(fh, off, 0, FILE_BEGIN);
+        *pix = (unsigned char *)VirtualAlloc(0, n, MEM_COMMIT, PAGE_READWRITE);
+        if (!*pix) { CloseHandle(fh); return 0; }
+        if (!ReadFile(fh, *pix, n, &got, 0) || got != n) {
+            CloseHandle(fh); VirtualFree(*pix, 0, MEM_RELEASE); *pix = 0; return 0;
+        }
     }
     CloseHandle(fh);
     return 1;
@@ -481,11 +924,22 @@ static int psd_read_alpha(const char *dir, int idx, int w, int h, unsigned char 
     }
     off = *(unsigned long *)&head[10];
     stride = ((w * 8 / 8) + 3) & ~3u;
-    raw = (unsigned char *)VirtualAlloc(0, stride * h, MEM_COMMIT, PAGE_READWRITE);
-    *alpha = (unsigned char *)VirtualAlloc(0, (unsigned long)w * h, MEM_COMMIT, PAGE_READWRITE);
-    if (!raw || !*alpha) { CloseHandle(fh); return 0; }
+    raw = (unsigned char *)VirtualAlloc(0, stride * (unsigned long)h, MEM_COMMIT, PAGE_READWRITE);
+    *alpha = (unsigned char *)VirtualAlloc(0, (unsigned long)w * (unsigned long)h, MEM_COMMIT, PAGE_READWRITE);
+    if (!raw || !*alpha) {
+        if (raw) VirtualFree(raw, 0, MEM_RELEASE);
+        if (*alpha) { VirtualFree(*alpha, 0, MEM_RELEASE); *alpha = 0; }
+        CloseHandle(fh);
+        return 0;
+    }
     SetFilePointer(fh, (LONG)off, 0, FILE_BEGIN);
-    if (!ReadFile(fh, raw, stride * h, &got, 0)) { CloseHandle(fh); return 0; }
+    if (!ReadFile(fh, raw, stride * (unsigned long)h, &got, 0) || got != stride * (unsigned long)h) {
+        VirtualFree(raw, 0, MEM_RELEASE);
+        VirtualFree(*alpha, 0, MEM_RELEASE);
+        *alpha = 0;
+        CloseHandle(fh);
+        return 0;
+    }
     CloseHandle(fh);
     for (y = 0; y < (unsigned long)h; y++) {
         memcpy(*alpha + y * w, raw + (h - 1 - y) * stride, w);
@@ -499,7 +953,7 @@ static int psd_count_views_matching(const char *dir, int w, int h, int max_views
 {
     int i, n = 0;
     int lim = (max_views > 0 && max_views <= 64) ? max_views : 64;
-    unsigned long plane = (w > 0 && h > 0) ? (unsigned long)w * (unsigned long)h : 0;
+    unsigned long long plane64 = (w > 0 && h > 0) ? (unsigned long long)(unsigned)w * (unsigned long long)(unsigned)h : 0ULL;
     for (i = 1; i <= lim; i++) {
         char p1[MAX_PATH], p2[MAX_PATH];
         HANDLE hf;
@@ -508,14 +962,16 @@ static int psd_count_views_matching(const char *dir, int w, int h, int max_views
         wsprintfA(p2, "%svwdt%03d.gjs", dir, i);
         if (GetFileAttributesA(p1) == INVALID_FILE_ATTRIBUTES) break;
         if (GetFileAttributesA(p2) == INVALID_FILE_ATTRIBUTES) break;
-        if (plane > 0) {
+        if (plane64 > 0ULL) {
+            unsigned long long fsz64;
             hf = CreateFileA(p1, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
             if (hf == INVALID_HANDLE_VALUE) break;
             fsz = GetFileSize(hf, NULL);
             CloseHandle(hf);
             if (fsz == INVALID_FILE_SIZE) break;
-            if (!((fsz >= plane * 3 && fsz - plane * 3 <= 2048) ||
-                  (fsz >= plane * 4 && fsz - plane * 4 <= 2048))) {
+            fsz64 = (unsigned long long)fsz;
+            if (!((fsz64 >= plane64 * 3ULL && fsz64 - plane64 * 3ULL <= 2048ULL) ||
+                  (fsz64 >= plane64 * 4ULL && fsz64 - plane64 * 4ULL <= 2048ULL))) {
                 break;
             }
         }
@@ -524,16 +980,22 @@ static int psd_count_views_matching(const char *dir, int w, int h, int max_views
     return n;
 }
 
+static int write_all(HANDLE fh, const void *buf, DWORD len)
+{
+    DWORD wr = 0;
+    return WriteFile(fh, buf, len, &wr, 0) && wr == len;
+}
+
 static int psd_assemble(const char *out_path, const char *dir, int w, int h, int views)
 {
     HANDLE fh;
-    DWORD wr = 0;
-    unsigned long plane = (unsigned long)w * h;
+    unsigned long plane;
     int i, k;
     int spp = 3;
     unsigned short color_mode = 3;  /* 3 = RGB, 4 = CMYK */
-    unsigned long name_pad, extra_len, rec_len, layer_info_len, lm_len;
+    unsigned long extra_len, rec_len, layer_info_len, lm_len;
     int li_pad = 0;
+    int io_ok = 1;
     unsigned char hdr[64];
     unsigned char *pix = 0, *alpha = 0;
     char namebuf[100][8];
@@ -559,21 +1021,36 @@ static int psd_assemble(const char *out_path, const char *dir, int w, int h, int
         }
         if (spp == 4) color_mode = 4;
     }
+    unsigned long long plane64 = (unsigned long long)(unsigned)w * (unsigned long long)(unsigned)h;
     int num_channels = spp + 1; /* Alpha + image channels */
-    unsigned long chan_len = plane + 2;
+    unsigned long long chan_len64 = plane64 + 2ULL;
+    unsigned long chan_len;
+    unsigned long long layer_info_len64, lm_len64, total_psd64;
 
     for (i = 0; i < views; i++) {
         wsprintfA(namebuf[i], "ghm%02d", i + 1);
     }
-    name_pad = 4;
     extra_len = 4 + 4 + 8;
     rec_len = 16 + 2 + num_channels * 6 + 8 + 4 + 4 + extra_len;
-    layer_info_len = 2 + (unsigned long)views * rec_len + (unsigned long)views * num_channels * chan_len;
-    if (layer_info_len & 1u) {
+    layer_info_len64 = 2ULL + (unsigned long long)views * (unsigned long long)rec_len
+                     + (unsigned long long)views * (unsigned long long)num_channels * chan_len64;
+    if (layer_info_len64 & 1ULL) {
         li_pad = 1;
-        layer_info_len += 1;
+        layer_info_len64 += 1ULL;
     }
-    lm_len = 4 + layer_info_len + 4;
+    lm_len64 = 4ULL + layer_info_len64 + 4ULL;
+    total_psd64 = 26ULL + 8ULL + 4ULL + lm_len64 + 2ULL + plane64 * (unsigned long long)spp;
+    if (plane64 == 0ULL || plane64 > 0x3FFFFFFFULL || chan_len64 > 0x7FFFFFFFULL || total_psd64 > 0x7FFFFFFFULL) {
+        note("PSD build: 文件大小 %llu 超过 PSD v1 2GB 上限，已安全拦截", total_psd64);
+        MessageBoxW(0, L"这张图生成的 PSD 会超过 PSD v1 的 2 GB 上限，导出已被安全拦截。\n\n"
+                       L"请降低尺寸或层数后再试一次。",
+                    L"导出 PSD 失败", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
+    plane = (unsigned long)plane64;
+    chan_len = (unsigned long)chan_len64;
+    layer_info_len = (unsigned long)layer_info_len64;
+    lm_len = (unsigned long)lm_len64;
 
     fh = CreateFileA(out_path, GENERIC_WRITE, 0, 0, CREATE_ALWAYS, 0, 0);
     if (fh == INVALID_HANDLE_VALUE) { note("PSD build: cannot create %s", out_path); return 0; }
@@ -589,13 +1066,13 @@ static int psd_assemble(const char *out_path, const char *dir, int w, int h, int
     hdr[20] = (unsigned char)(w >> 8);  hdr[21] = (unsigned char)w;
     hdr[22] = 0; hdr[23] = 8;
     hdr[24] = (unsigned char)(color_mode >> 8); hdr[25] = (unsigned char)color_mode;
-    WriteFile(fh, hdr, 26, &wr, 0);
-    { unsigned char z[4] = {0,0,0,0}; WriteFile(fh, z, 4, &wr, 0); WriteFile(fh, z, 4, &wr, 0); }
+    io_ok &= write_all(fh, hdr, 26);
+    { unsigned char z[4] = {0,0,0,0}; io_ok &= write_all(fh, z, 4); io_ok &= write_all(fh, z, 4); }
     { unsigned char b[4] = {(unsigned char)(lm_len>>24),(unsigned char)(lm_len>>16),(unsigned char)(lm_len>>8),(unsigned char)lm_len};
-      WriteFile(fh, b, 4, &wr, 0); }
+      io_ok &= write_all(fh, b, 4); }
     { unsigned char b[4] = {(unsigned char)(layer_info_len>>24),(unsigned char)(layer_info_len>>16),(unsigned char)(layer_info_len>>8),(unsigned char)layer_info_len};
-      WriteFile(fh, b, 4, &wr, 0); }
-    { unsigned char b[2] = {0, (unsigned char)views}; WriteFile(fh, b, 2, &wr, 0); }
+      io_ok &= write_all(fh, b, 4); }
+    { unsigned char b[2] = {0, (unsigned char)views}; io_ok &= write_all(fh, b, 2); }
 
     /* 层记录 */
     for (i = 0; i < views; i++) {
@@ -616,67 +1093,75 @@ static int psd_assemble(const char *out_path, const char *dir, int w, int h, int
         }
         memcpy(rec + p, "8BIMnorm", 8); p += 8;
         rec[p++] = 255; rec[p++] = 0; rec[p++] = 0; rec[p++] = 0;
-        rec[p++] = 0; rec[p++] = 0; rec[p++] = 0; rec[p++] = extra_len;
+        rec[p++] = 0; rec[p++] = 0; rec[p++] = 0; rec[p++] = (unsigned char)extra_len;
         rec[p++] = 0; rec[p++] = 0; rec[p++] = 0; rec[p++] = 0;           /* 蒙版 */
         rec[p++] = 0; rec[p++] = 0; rec[p++] = 0; rec[p++] = 0;           /* 混合范围 */
         rec[p++] = 5; memcpy(rec + p, namebuf[i], 5); p += 5;
         rec[p++] = 0; rec[p++] = 0;
-        WriteFile(fh, rec, p, &wr, 0);
+        io_ok &= write_all(fh, rec, (DWORD)p);
     }
 
     /* 每层通道：alpha(-1) + 分量通道 */
-    for (i = 1; i <= views; i++) {
-        int v_spp = 3;
+    for (i = 1; i <= views && io_ok; i++) {
+        int v_spp = spp;
         int okv = psd_read_vwd(dir, i, w, h, &v_spp, &pix);
         int oka = psd_read_alpha(dir, i, w, h, &alpha);
-        if (!okv || !oka) {
-            note("PSD build: 缺视图 %d (pix=%d alpha=%d)", i, okv, oka);
-            if (pix) VirtualFree(pix, 0, MEM_RELEASE);
-            if (alpha) VirtualFree(alpha, 0, MEM_RELEASE);
+        if (!okv || !oka || v_spp != spp) {
+            note("PSD build: 视图 %d 异常 (pix=%d alpha=%d v_spp=%d spp=%d)", i, okv, oka, v_spp, spp);
+            if (pix) { VirtualFree(pix, 0, MEM_RELEASE); pix = 0; }
+            if (alpha) { VirtualFree(alpha, 0, MEM_RELEASE); alpha = 0; }
             CloseHandle(fh);
             DeleteFileA(out_path);
             return 0;
         }
         { unsigned char z[2] = {0,0};
-          WriteFile(fh, z, 2, &wr, 0);
-          WriteFile(fh, alpha, plane, &wr, 0); }
-        for (k = 0; k < spp; k++) {
+          io_ok &= write_all(fh, z, 2);
+          io_ok &= write_all(fh, alpha, plane); }
+        for (k = 0; k < spp && io_ok; k++) {
             unsigned long x;
             unsigned char *tmp = (unsigned char *)VirtualAlloc(0, plane, MEM_COMMIT, PAGE_READWRITE);
             if (!tmp) { VirtualFree(pix, 0, MEM_RELEASE); VirtualFree(alpha, 0, MEM_RELEASE); CloseHandle(fh); DeleteFileA(out_path); return 0; }
             for (x = 0; x < plane; x++) tmp[x] = pix[x * spp + k];
-            { unsigned char z[2] = {0,0}; WriteFile(fh, z, 2, &wr, 0); }
-            WriteFile(fh, tmp, plane, &wr, 0);
+            { unsigned char z[2] = {0,0}; io_ok &= write_all(fh, z, 2); }
+            io_ok &= write_all(fh, tmp, plane);
             VirtualFree(tmp, 0, MEM_RELEASE);
         }
-        VirtualFree(pix, 0, MEM_RELEASE);
-        VirtualFree(alpha, 0, MEM_RELEASE);
+        VirtualFree(pix, 0, MEM_RELEASE); pix = 0;
+        VirtualFree(alpha, 0, MEM_RELEASE); alpha = 0;
         note("PSD build: 层 %d/%d 完成", i, views);
     }
-    if (li_pad) { unsigned char z1 = 0; WriteFile(fh, &z1, 1, &wr, 0); }
-    { unsigned char z[4] = {0,0,0,0}; WriteFile(fh, z, 4, &wr, 0); }   /* 全局蒙版 */
+    if (li_pad) { unsigned char z1 = 0; io_ok &= write_all(fh, &z1, 1); }
+    { unsigned char z[4] = {0,0,0,0}; io_ok &= write_all(fh, z, 4); }   /* 全局蒙版 */
 
     /* 合并图（第 1 个视图）: Image Data Section 头部只有 1 个 2 字节 Raw 压缩标志 */
-    { unsigned char z[2] = {0,0}; WriteFile(fh, z, 2, &wr, 0); }
-    if (psd_read_vwd(dir, 1, w, h, &spp, &pix)) {
+    { unsigned char z[2] = {0,0}; io_ok &= write_all(fh, z, 2); }
+    if (io_ok && psd_read_vwd(dir, 1, w, h, &spp, &pix)) {
         unsigned char *tmp = (unsigned char *)VirtualAlloc(0, plane, MEM_COMMIT, PAGE_READWRITE);
         if (tmp) {
             unsigned long x; int kk;
-            for (kk = 0; kk < spp; kk++) {
+            for (kk = 0; kk < spp && io_ok; kk++) {
                 for (x = 0; x < plane; x++) tmp[x] = pix[x * spp + kk];
-                WriteFile(fh, tmp, plane, &wr, 0);
+                io_ok &= write_all(fh, tmp, plane);
             }
             VirtualFree(tmp, 0, MEM_RELEASE);
         } else {
-            unsigned char *zbuf = (unsigned char *)VirtualAlloc(0, plane, MEM_COMMIT, PAGE_READWRITE);
-            if (zbuf) { int kk; for (kk = 0; kk < spp; kk++) WriteFile(fh, zbuf, plane, &wr, 0); VirtualFree(zbuf, 0, MEM_RELEASE); }
+            io_ok = 0;
         }
-        VirtualFree(pix, 0, MEM_RELEASE);
-    } else {
+        VirtualFree(pix, 0, MEM_RELEASE); pix = 0;
+    } else if (io_ok) {
         unsigned char *zbuf = (unsigned char *)VirtualAlloc(0, plane, MEM_COMMIT, PAGE_READWRITE);
-        if (zbuf) { int kk; for (kk = 0; kk < spp; kk++) WriteFile(fh, zbuf, plane, &wr, 0); VirtualFree(zbuf, 0, MEM_RELEASE); }
+        if (zbuf) { int kk; for (kk = 0; kk < spp && io_ok; kk++) io_ok &= write_all(fh, zbuf, plane); VirtualFree(zbuf, 0, MEM_RELEASE); }
+        else io_ok = 0;
     }
     CloseHandle(fh);
+    if (!io_ok) {
+        note("PSD build: 写入失败（可能磁盘空间不足），清理 %s", out_path);
+        DeleteFileA(out_path);
+        MessageBoxW(0, L"写 PSD 时出错，文件没能完整落盘（常见原因是磁盘空间不足或目标目录没有写权限）。\n\n"
+                       L"已删除不完整的文件，请清理磁盘后重试。",
+                    L"导出 PSD 失败", MB_OK | MB_ICONWARNING);
+        return 0;
+    }
     note("PSD build: 完成 %s (spp=%d mode=%d)", out_path, spp, color_mode);
     return 1;
 }
@@ -747,7 +1232,6 @@ static void psd_maybe_schedule(const char *path)
  */
 
 __attribute__((used)) typedef int (__stdcall *PF_WRITEPSD)(const char *, const char *, int, int, int, int, int, int, int, int);
-static PF_WRITEPSD o_writepsd;
 
 static char g_native_file[MAX_PATH], g_native_dir[MAX_PATH];
 static volatile int g_main_closing = 0;
@@ -822,50 +1306,52 @@ static void * WINAPI e_gpa(HMODULE mod, LPCSTR name)
 
 static BOOL WINAPI e_gsfn(void *p)
 {
-    if (capture_mode() && o_gsfn) return ((BOOL (WINAPI *)(void *))o_gsfn)(p);
-    char *file = *(char **)((char *)p + 0x1C);
-    unsigned maxfile = *(unsigned *)((char *)p + 0x20);
-    /* 保存框不该继承 PSD 的 ASCII 别名（会跑到 ok3dtemp 且名字是哈希） */
-    if (file && maxfile && g_alias_src[0]) {   /* alias_keep_suffix */
-        const char *bn = file, *q = file;
-        while (*q) { if (*q == '\\' || *q == '/') bn = q + 1; q++; }
-        if (strncmp(bn, "ok3d_ascii_", 11) == 0) {
-            const char *rest = bn + 11;
-            const char *src = g_alias_src, *q2 = g_alias_src, *b2 = g_alias_src;
-            char nm[MAX_PATH];
-            int i = 0;
-            int k;
-            for (k = 0; k < 8 && rest[k]; k++) ;          /* 跳过 8 位哈希 */
-            rest += k;
-            while (*q2) { if (*q2 == '\\' || *q2 == '/') b2 = q2 + 1; q2++; }
-            for (q2 = b2; *q2 && *q2 != '.' && i < MAX_PATH - 32; q2++) nm[i++] = *q2;
-            nm[i] = 0;
-            if (*rest) lstrcatA(nm, rest);                /* 保留程序加的后缀/扩展名 */
-            else lstrcatA(nm, ".tif");
-            lstrcpynA(file, nm, maxfile);
-            note("gsfn: 别名 -> %s（保留后缀 %s）", nm, rest);
-        }
+    char *file = 0;
+    unsigned maxfile = 0;
+
+    if (p) {
+        file = *(char **)((char *)p + 0x1C);
+        maxfile = *(unsigned *)((char *)p + 0x20);
     }
+    if (capture_mode() && o_gsfn) return ((BOOL (WINAPI *)(void *))o_gsfn)(p);
+
+    /* 保存框不该继承 PSD 的 ASCII 别名：目录改回源目录，文件名去掉哈希 */
+    restore_ofn_from_alias(p);
+
     if (g_isave < g_nsave) {
-        if (file && maxfile) lstrcpynA(file, g_saves[g_isave], maxfile);
-        note("EMU gsfn -> %s", g_saves[g_isave]);
+        const char *want = g_saves[g_isave];
+        if (file && maxfile) lstrcpynA(file, want, maxfile);
+        note("EMU gsfn -> %s", want);
+        if (is_prj_ext(want)) lstrcpynA(g_saveas_expect, want, MAX_PATH);
         if (cfg_on("psd_build", 0, "_psd_build.txt"))
-            psd_maybe_schedule(g_saves[g_isave]);
+            psd_maybe_schedule(want);
         g_isave++;
         if (g_isave >= g_nsave) g_isave = g_nsave - 1;
         return TRUE;
     }
     note("EMU gsfn exhausted");
     if (o_gsfn) {
+        BOOL ok;
         /* 防止系统保存框改变工作目录导致主程序找不到相对路径 DLL */
         if (p) *(DWORD *)((char *)p + 0x34) |= 0x00000008; /* OFN_NOCHANGEDIR */
-        return ((BOOL (WINAPI *)(void *))o_gsfn)(p);
+        ok = ((BOOL (WINAPI *)(void *))o_gsfn)(p);
+        if (ok && file && maxfile && file[0]) {
+            char picked[MAX_PATH];
+            lstrcpynA(picked, file, MAX_PATH);
+            if (is_prj_ext(picked)) lstrcpynA(g_saveas_expect, picked, MAX_PATH);
+            if (cfg_on("psd_build", 0, "_psd_build.txt"))
+                psd_maybe_schedule(picked);
+        }
+        return ok;
     }
     return FALSE;
 }
 
-static HANDLE g_tif_handles[8];
-static char g_tif_paths[8][MAX_PATH];
+#define MAX_TIF_HANDLES 32
+static HANDLE g_tif_handles[MAX_TIF_HANDLES];
+static char g_tif_paths[MAX_TIF_HANDLES][MAX_PATH];
+static int g_tif_next;
+static volatile LONG g_tif_lock;
 
 static int is_user_tiff_path(const char *path)
 {
@@ -895,13 +1381,126 @@ static void track_tif_handle(HANDLE h, const char *path)
 {
     int i;
     if (h == INVALID_HANDLE_VALUE || !h || !is_user_tiff_path(path)) return;
-    for (i = 0; i < 8; i++) {
+    while (InterlockedExchange(&g_tif_lock, 1)) Sleep(0);
+    for (i = 0; i < MAX_TIF_HANDLES; i++) {
         if (!g_tif_handles[i] || g_tif_handles[i] == h) {
             g_tif_handles[i] = h;
             lstrcpynA(g_tif_paths[i], path, MAX_PATH);
+            InterlockedExchange(&g_tif_lock, 0);
             return;
         }
     }
+    i = g_tif_next;
+    g_tif_next = (g_tif_next + 1) % MAX_TIF_HANDLES;
+    g_tif_handles[i] = h;
+    lstrcpynA(g_tif_paths[i], path, MAX_PATH);
+    InterlockedExchange(&g_tif_lock, 0);
+}
+
+/* 正在写的工程句柄：关闭时要把被别名污染的 PSD 首行换回真实路径 */
+#define MAX_PRJ_HANDLES 16
+static HANDLE g_prj_handles[MAX_PRJ_HANDLES];
+static char   g_prj_paths[MAX_PRJ_HANDLES][MAX_PATH];
+static int    g_prj_next;
+static volatile LONG g_prj_lock;
+
+static void track_prj_handle(HANDLE h, const char *path)
+{
+    int i;
+    if (h == INVALID_HANDLE_VALUE || !h || !path || !path[0]) return;
+    while (InterlockedExchange(&g_prj_lock, 1)) Sleep(0);
+    for (i = 0; i < MAX_PRJ_HANDLES; i++) {
+        if (g_prj_handles[i] == h) {
+            lstrcpynA(g_prj_paths[i], path, MAX_PATH);
+            InterlockedExchange(&g_prj_lock, 0);
+            return;
+        }
+    }
+    for (i = 0; i < MAX_PRJ_HANDLES; i++) {
+        if (!g_prj_handles[i]) {
+            g_prj_handles[i] = h;
+            lstrcpynA(g_prj_paths[i], path, MAX_PATH);
+            InterlockedExchange(&g_prj_lock, 0);
+            return;
+        }
+    }
+    i = g_prj_next;
+    g_prj_next = (g_prj_next + 1) % MAX_PRJ_HANDLES;
+    g_prj_handles[i] = h;
+    lstrcpynA(g_prj_paths[i], path, MAX_PATH);
+    InterlockedExchange(&g_prj_lock, 0);
+}
+
+/* 关闭工程句柄后，把首行里的缓存路径原地换回真实长路径 */
+static void fix_saved_tw3d2_line1(const char *path)
+{
+    HANDLE fh;
+    DWORD got = 0, size = 0, wr = 0;
+    char *buf;
+    int len1, rep_len, new_len;
+    if (!path || !path[0]) return;
+    if (!(ends_with_i(path, ".tw3d2") || ends_with_i(path, ".tw3d"))) return;
+    if (!g_alias_src[0] || !g_alias_dst[0]) return;
+
+    fh = o_cfa ? o_cfa(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0)
+               : CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    size = GetFileSize(fh, 0);
+    if (size == INVALID_FILE_SIZE || size == 0 || size > 8 * 1024 * 1024) {
+        if (o_ch) o_ch(fh); else CloseHandle(fh);
+        return;
+    }
+    buf = (char *)VirtualAlloc(0, size + 2, MEM_COMMIT, PAGE_READWRITE);
+    if (!buf) { if (o_ch) o_ch(fh); else CloseHandle(fh); return; }
+    if (!ReadFile(fh, buf, size, &got, 0) || got != size) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+        if (o_ch) o_ch(fh); else CloseHandle(fh);
+        return;
+    }
+    buf[size] = 0;
+
+    len1 = 0;
+    while (len1 < (int)size && buf[len1] != '\r' && buf[len1] != '\n') len1++;
+    if (len1 <= 0 || len1 >= MAX_PATH) {
+        VirtualFree(buf, 0, MEM_RELEASE);
+        if (o_ch) o_ch(fh); else CloseHandle(fh);
+        return;
+    }
+
+    /* 首行必须是别名副本路径（忽略大小写、允许叠加分隔符） */
+    {
+        char line[MAX_PATH];
+        char clean[MAX_PATH];
+        memcpy(line, buf, (size_t)len1); line[len1] = 0;
+        trim_path_line(line);
+        path_squeeze(line, clean, MAX_PATH);
+        if (lstrcmpiA(clean, g_alias_dst) != 0) {
+            VirtualFree(buf, 0, MEM_RELEASE);
+            if (o_ch) o_ch(fh); else CloseHandle(fh);
+            return;
+        }
+    }
+
+    rep_len = lstrlenA(g_alias_src);
+    new_len = rep_len + (int)size - len1;
+    {
+        char *nb = (char *)VirtualAlloc(0, (size_t)new_len + 1, MEM_COMMIT, PAGE_READWRITE);
+        if (!nb) {
+            VirtualFree(buf, 0, MEM_RELEASE);
+            if (o_ch) o_ch(fh); else CloseHandle(fh);
+            return;
+        }
+        memcpy(nb, g_alias_src, (size_t)rep_len);
+        memcpy(nb + rep_len, buf + len1, (size_t)(size - (DWORD)len1));
+        SetFilePointer(fh, 0, 0, FILE_BEGIN);
+        WriteFile(fh, nb, (DWORD)new_len, &wr, 0);
+        SetFilePointer(fh, new_len, 0, FILE_BEGIN);
+        SetEndOfFile(fh);
+        VirtualFree(nb, 0, MEM_RELEASE);
+    }
+    VirtualFree(buf, 0, MEM_RELEASE);
+    if (o_ch) o_ch(fh); else CloseHandle(fh);
+    note("PRJ line1: %s 首行已还原为 %s", path, g_alias_src);
 }
 
 static void fix_exported_tiff_header(const char *path)
@@ -984,9 +1583,13 @@ static void fix_exported_tiff_header(const char *path)
 static BOOL WINAPI e_ch(HANDLE h)
 {
     char tif_path[MAX_PATH];
-    int has_tif = 0, i;
+    char prj_path[MAX_PATH];
+    int has_tif = 0, has_prj = 0, i;
     tif_path[0] = 0;
-    for (i = 0; i < 8; i++) {
+    prj_path[0] = 0;
+
+    while (InterlockedExchange(&g_tif_lock, 1)) Sleep(0);
+    for (i = 0; i < MAX_TIF_HANDLES; i++) {
         if (g_tif_handles[i] == h) {
             lstrcpynA(tif_path, g_tif_paths[i], MAX_PATH);
             g_tif_handles[i] = NULL;
@@ -995,6 +1598,20 @@ static BOOL WINAPI e_ch(HANDLE h)
             break;
         }
     }
+    InterlockedExchange(&g_tif_lock, 0);
+
+    while (InterlockedExchange(&g_prj_lock, 1)) Sleep(0);
+    for (i = 0; i < MAX_PRJ_HANDLES; i++) {
+        if (g_prj_handles[i] == h) {
+            lstrcpynA(prj_path, g_prj_paths[i], MAX_PATH);
+            g_prj_handles[i] = NULL;
+            g_prj_paths[i][0] = 0;
+            has_prj = 1;
+            break;
+        }
+    }
+    InterlockedExchange(&g_prj_lock, 0);
+
     if (is_dev_handle(h)) {
         for (i = 0; i < g_ndev; i++) if (g_devs[i] == h) { g_devs[i] = g_devs[--g_ndev]; break; }
         note("EMU close dev handle");
@@ -1003,6 +1620,8 @@ static BOOL WINAPI e_ch(HANDLE h)
         BOOL r = o_ch ? o_ch(h) : CloseHandle(h);
         if (has_tif && tif_path[0])
             fix_exported_tiff_header(tif_path);
+        if (has_prj && prj_path[0])
+            fix_saved_tw3d2_line1(prj_path);
         return r;
     }
 }
@@ -1016,12 +1635,40 @@ static void store_init(void)
     memcpy(g_store + 0x1A, K_BLOB26, 26);
 }
 
+/* 运行期临时文件路径：<TEMP>\psdto3d_rt\p<PID>_<leaf>
+   绝不写程序根目录；TEMP 不可用时退回 C:\ok3dtemp。 */
+static int rt_temp_path(const char *leaf, char *out, int outsz)
+{
+    char base[MAX_PATH], cand[MAX_PATH];
+    DWORD pid;
+    int n;
+    if (!leaf || !out || outsz <= 0) return 0;
+    pid = GetCurrentProcessId();
+
+    n = GetTempPathA(MAX_PATH, base);
+    if (n > 0 && n < MAX_PATH) {
+        if (base[n - 1] != '\\') { lstrcatA(base, "\\"); }
+        lstrcatA(base, "psdto3d_rt\\");
+        CreateDirectoryA(base, NULL);
+        wsprintfA(cand, "%sp%lu_%s", base, (unsigned long)pid, leaf);
+        if ((int)lstrlenA(cand) < outsz && lstrlenA(cand) < MAX_PATH) {
+            lstrcpynA(out, cand, outsz);
+            return 1;
+        }
+    }
+    lstrcpyA(base, "C:\\ok3dtemp\\");
+    CreateDirectoryA(base, NULL);
+    wsprintfA(cand, "%sp%lu_%s", base, (unsigned long)pid, leaf);
+    if ((int)lstrlenA(cand) >= outsz || lstrlenA(cand) >= MAX_PATH) return 0;
+    lstrcpynA(out, cand, outsz);
+    return 1;
+}
+
 static void make_dev_file(void)
 {
     char inf[MAX_PATH], dev[MAX_PATH], buf[4096];
-    FILE *f;
-    HANDLE h;
-    DWORD n = 0;
+    HANDLE h, of;
+    DWORD n = 0, wr = 0;
     lstrcpyA(inf, g_dir);
     lstrcatA(inf, "psdto3d104.inf");
     h = CreateFileA(inf, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
@@ -1037,12 +1684,13 @@ static void make_dev_file(void)
     }
     memcpy(buf, K_BLOB26, 26);
     buf[26 + n] = 0x0C;
-    lstrcpyA(dev, g_dir);
-    lstrcatA(dev, "_dongle_dev.bin");
-    f = fopen(dev, "wb");
-    if (!f) return;
-    fwrite(buf, 1, 27 + n, f);
-    fclose(f);
+    if (!rt_temp_path("dongle_dev.bin", dev, MAX_PATH)) return;
+    if (!g_rt_dev[0]) lstrcpynA(g_rt_dev, dev, MAX_PATH);
+    of = CreateFileA(dev, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                     0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0);
+    if (of == INVALID_HANDLE_VALUE) return;
+    WriteFile(of, buf, 27 + n, &wr, 0);
+    CloseHandle(of);
 }
 
 static int g_cap = -1;
@@ -1108,19 +1756,27 @@ static void norm_stem(const char *name, char *out)
     for (q = tmp; *q; q++) if (*q == '.') dot = q;
     if (dot) tmp[(int)(dot - tmp)] = 0;
     len = lstrlenA(tmp);
-    /* 去掉结尾的 (18) 这种括号尾巴 */
+    /* 去掉结尾的 (18) / （18） 这种括号尾巴 */
     if (len > 0 && tmp[len - 1] == ')') {
         int i;
         for (i = len - 2; i >= 0; i--) if (tmp[i] == '(') { len = i; break; }
         while (len > 0 && tmp[len - 1] == ' ') len--;
         tmp[len] = 0;
+    } else if (len >= 2 && (unsigned char)tmp[len - 2] == 0xA3 && (unsigned char)tmp[len - 1] == 0xA9) {
+        /* GBK 全角右括号 ）= A3 A9 */
+        int i;
+        for (i = len - 4; i >= 0; i--) {
+            if ((unsigned char)tmp[i] == 0xA3 && (unsigned char)tmp[i + 1] == 0xA8) { len = i; break; }
+        }
+        while (len > 0 && tmp[len - 1] == ' ') len--;
+        tmp[len] = 0;
     }
-    /* 去掉结尾的  -1 / -1 / _3 这种尾巴 */
+    /* 去掉结尾的  -1 / +1 / _3 这种尾巴 */
     for (;;) {
         int cut = len;
         while (cut > 0 && tmp[cut - 1] >= '0' && tmp[cut - 1] <= '9') cut--;
         if (cut > 0 && cut < len &&
-            (tmp[cut - 1] == ' ' || tmp[cut - 1] == '-' || tmp[cut - 1] == '_')) {
+            (tmp[cut - 1] == ' ' || tmp[cut - 1] == '-' || tmp[cut - 1] == '_' || tmp[cut - 1] == '+')) {
             cut--;
             while (cut > 0 && tmp[cut - 1] == ' ') cut--;
             len = cut;
@@ -1129,179 +1785,399 @@ static void norm_stem(const char *name, char *out)
         }
         break;
     }
-    while (len > 0 && (tmp[len - 1] == ' ' || tmp[len - 1] == '-' || tmp[len - 1] == '_')) tmp[--len] = 0;
+    while (len > 0 && (tmp[len - 1] == ' ' || tmp[len - 1] == '-' ||
+                       tmp[len - 1] == '_' || tmp[len - 1] == '+')) tmp[--len] = 0;
     lstrcpynA(out, tmp, MAX_PATH);
 }
 
-static int gxwj_find_psd(const char *prjdir, const char *orig, char *out)
+/* 路径首行清洗：去首尾空白、制表、换行，以及成对首尾双引号 */
+static void trim_path_line(char *s)
 {
-    char cand[MAX_PATH], stem[MAX_PATH], want[MAX_PATH];
-    const char *b = orig, *q = orig;
+    int len, a = 0, b;
+    if (!s) return;
+    len = lstrlenA(s);
+    while (a < len && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+    b = len;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+    if (b - a >= 2 && s[a] == '"' && s[b - 1] == '"') { a++; b--; }
+    if (a > 0) { int i; for (i = a; i < b; i++) s[i - a] = s[i]; }
+    s[b - a] = 0;
+    return;
+}
+
+/* 判断一个路径是不是存在且不是目录 */
+static int file_exists_notdir(const char *p)
+{
+    DWORD a;
+    if (!p || !p[0]) return 0;
+    a = GetFileAttributesA(p);
+    if (a == INVALID_FILE_ATTRIBUTES) return 0;
+    if (a & FILE_ATTRIBUTE_DIRECTORY) return 0;
+    return 1;
+}
+
+/* 在工程目录里尽量把 PSD 找出来。
+   orig    = 工程第 0 行里写的（可能已失效/乱码/不同名）
+   prjpath = 工程文件本身路径（可为 NULL），用来按工程名主干兜底 */
+static int gxwj_find_psd(const char *prjdir, const char *orig, const char *prjpath, char *out)
+{
+    char cand[MAX_PATH], stem[MAX_PATH], want[MAX_PATH], want_prj[MAX_PATH];
+    char only[MAX_PATH], hit_orig[MAX_PATH], hit_prj[MAX_PATH];
+    const char *b, *pb = 0;
     WIN32_FIND_DATAA fd;
     HANDLE hs;
-    int n = 0;
-    char only[MAX_PATH];
+    int n = 0, have_orig = 0, have_prj = 0;
+    int dl = lstrlenA(prjdir);
 
-    while (*q) { if (*q == '\\' || *q == '/') b = q + 1; q++; }
+    if (!prjdir || !orig || !out || dl <= 0) return 0;
+    b = path_basename(orig);
     norm_stem(b, want);                              /* 目标主干 */
-
-    /* 1) 原样同名 */
-    wsprintfA(cand, "%s%s", prjdir, b);
-    if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) { lstrcpynA(out, cand, MAX_PATH); return 1; }
-
-    /* 2) 规范化后同名 */
-    wsprintfA(cand, "%s*.psd", prjdir);
-    hs = FindFirstFileA(cand, &fd);
-    if (hs != INVALID_HANDLE_VALUE) {
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            n++;
-            wsprintfA(only, "%s%s", prjdir, fd.cFileName);
-            norm_stem(fd.cFileName, stem);
-            if (!lstrcmpiA(stem, want)) {
-                FindClose(hs);
-                lstrcpynA(out, only, MAX_PATH);
-                return 1;
-            }
-        } while (FindNextFileA(hs, &fd));
-        FindClose(hs);
+    want_prj[0] = 0;
+    if (prjpath && prjpath[0]) {
+        pb = path_basename(prjpath);
+        norm_stem(pb, want_prj);
     }
-    /* 3) 目录里只有一个 .psd */
-    if (n == 1) { lstrcpynA(out, only, MAX_PATH); return 1; }
+    only[0] = 0; hit_orig[0] = 0; hit_prj[0] = 0;
+
+    /* 1) 原样同名；工程里只写了主干名时补一次 .psd 再试 */
+    if (lstrlenA(b) + dl + 1 < MAX_PATH) {
+        wsprintfA(cand, "%s%s", prjdir, b);
+        if (file_exists_notdir(cand)) { lstrcpynA(out, cand, MAX_PATH); return 1; }
+        if ((lstrlenA(b) <= 4 || lstrcmpiA(b + lstrlenA(b) - 4, ".psd") != 0) &&
+            lstrlenA(b) + dl + 5 < MAX_PATH) {
+            wsprintfA(cand, "%s%s.psd", prjdir, b);
+            if (file_exists_notdir(cand)) { lstrcpynA(out, cand, MAX_PATH); return 1; }
+        }
+    }
+
+    /* 2) 与工程文件同名主干 + .psd（工程与 PSD 同时改名也能命中） */
+    if (want_prj[0] && dl + lstrlenA(want_prj) + 5 < MAX_PATH) {
+        wsprintfA(cand, "%s%s.psd", prjdir, want_prj);
+        if (file_exists_notdir(cand)) { lstrcpynA(out, cand, MAX_PATH); return 1; }
+    }
+
+    /* 3) 单遍扫描 *.psd：同时记录 原主干命中 / 工程主干命中 / 唯一文件 */
+    if (dl + 6 < MAX_PATH) {
+        wsprintfA(cand, "%s*.psd", prjdir);
+        hs = FindFirstFileA(cand, &fd);
+        if (hs != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                n++;
+                if (dl + lstrlenA(fd.cFileName) + 1 >= MAX_PATH) continue;
+                wsprintfA(only, "%s%s", prjdir, fd.cFileName);
+                norm_stem(fd.cFileName, stem);
+                if (!have_orig && want[0] && !lstrcmpiA(stem, want)) {
+                    have_orig = 1;
+                    lstrcpynA(hit_orig, only, MAX_PATH);
+                }
+                if (!have_prj && want_prj[0] && !lstrcmpiA(stem, want_prj)) {
+                    have_prj = 1;
+                    lstrcpynA(hit_prj, only, MAX_PATH);
+                }
+            } while (FindNextFileA(hs, &fd));
+            FindClose(hs);
+        }
+    }
+    if (have_orig) { lstrcpynA(out, hit_orig, MAX_PATH); return 1; }
+    if (have_prj)  { lstrcpynA(out, hit_prj, MAX_PATH);  return 1; }
+    /* 4) 目录里只有一个 .psd */
+    if (n == 1 && only[0]) { lstrcpynA(out, only, MAX_PATH); return 1; }
     return 0;
 }
 
 
-/* 把 a\\b\\\\c 这类重复分隔符压成一个 */
+/* 把 a\\b\\\\c 这类重复分隔符压成一个（GBK 安全：按字符步进，不劈汉字） */
 static void path_squeeze(const char *in, char *out, int outsz)
 {
     int i = 0;
     int last_sep = 0;
+    const char *p;
     if (!in || !out || outsz <= 1) return;
-    while (*in && i < outsz - 1) {
-        if (*in == '\\' || *in == '/') {
+    for (p = in; *p && i < outsz - 1; p = CharNextA(p)) {
+        if (*p == '\\' || *p == '/') {
             if (!last_sep) { out[i++] = '\\'; last_sep = 1; }
+        } else if (CharNextA(p) - p == 2) {
+            out[i++] = p[0];
+            if (i < outsz - 1) out[i++] = p[1];
+            last_sep = 0;
         } else {
-            out[i++] = *in;
+            out[i++] = *p;
             last_sep = 0;
         }
-        in++;
     }
     out[i] = 0;
 }
 
+/* 行扫描（严格模式）：只把 \r\n 当换行，单独的 \r / \n 原样留在行内容里。
+   这与旧实现完全一致，保证已有工程零回归。*/
+static int next_line_crlf(const char *buf, DWORD len, DWORD *pos, DWORD *start, DWORD *llen)
+{
+    DWORD p = *pos, s;
+    if (p >= len) return 0;
+    s = p;
+    while (p < len) {
+        if (buf[p] == '\r' && p + 1 < len && buf[p + 1] == '\n') break;
+        p++;
+    }
+    *start = s;
+    *llen = p - s;
+    if (p < len) p += 2;          /* 跳过 CRLF */
+    *pos = p;
+    return 1;
+}
+
+/* 行扫描（LF 模式）：仅 \n 当换行。只在整文件一个 CRLF 都没有时启用，
+   用来兼容被编辑器改成纯 LF 的工程；99 版工程里的孤立 \r 不会被误拆。*/
+static int next_line_lf(const char *buf, DWORD len, DWORD *pos, DWORD *start, DWORD *llen)
+{
+    DWORD p = *pos, s;
+    if (p >= len) return 0;
+    s = p;
+    while (p < len && buf[p] != '\n') p++;
+    *start = s;
+    *llen = p - s;
+    if (p < len) p += 1;          /* 跳过 LF */
+    *pos = p;
+    return 1;
+}
+
+/* 文件里是否存在至少一个 CRLF */
+static int has_crlf(const char *buf, DWORD len)
+{
+    DWORD i;
+    for (i = 0; i + 1 < len; i++) {
+        if (buf[i] == '\r' && buf[i + 1] == '\n') return 1;
+    }
+    return 0;
+}
+
+/* 后缀忽略大小写比较 */
+static int ends_with_i(const char *s, const char *suffix)
+{
+    int ls, lf;
+    if (!s || !suffix) return 0;
+    ls = lstrlenA(s);
+    lf = lstrlenA(suffix);
+    if (lf <= 0 || lf > ls) return 0;
+    return lstrcmpiA(s + ls - lf, suffix) == 0;
+}
+
+/* 64KB 写缓冲：统一把换行规范成 CRLF，避免大量小 WriteFile */
+typedef struct {
+    HANDLE h;
+    char  *p;
+    DWORD  cap, used;
+    int    bad;
+} WBUF;
+
+static void wb_init(WBUF *w, HANDLE h)
+{
+    w->h = h;
+    w->used = 0;
+    w->bad = 0;
+    w->cap = 65536;
+    w->p = (char *)VirtualAlloc(0, w->cap, MEM_COMMIT, PAGE_READWRITE);
+    if (!w->p) w->bad = 1;
+}
+
+static void wb_flush(WBUF *w)
+{
+    DWORD wr = 0;
+    if (w->bad || !w->p) { w->used = 0; return; }
+    if (!WriteFile(w->h, w->p, w->used, &wr, 0) || wr != w->used) w->bad = 1;
+    w->used = 0;
+}
+
+static void wb_put(WBUF *w, const char *s, DWORD n)
+{
+    if (w->bad || !w->p) return;
+    while (n > 0) {
+        DWORD room = w->cap - w->used;
+        DWORD take = (n < room) ? n : room;
+        memcpy(w->p + w->used, s, take);
+        w->used += take;
+        s += take;
+        n -= take;
+        if (w->used >= w->cap) wb_flush(w);
+    }
+}
+
+static void wb_line(WBUF *w, const char *s, DWORD n)
+{
+    wb_put(w, s, n);
+    wb_put(w, "\r\n", 2);
+}
+
+static void wb_free(WBUF *w)
+{
+    if (w->p) VirtualFree(w->p, 0, MEM_RELEASE);
+    w->p = 0;
+}
+
+/* 转换缓存：源文件路径/大小/时间 → 产物路径。e_cfa 写回同文件时要能失效它。 */
+static char gxwj_cached_src[MAX_PATH];
+static char gxwj_cached_out[MAX_PATH];
+static unsigned long gxwj_cached_size, gxwj_cached_time;
+
 static int gxwj_convert(const char *src, char *out, int outsz)
 {
-    HANDLE fh;
-    DWORD size, got = 0;
-    char *buf, *lines[4096];
-    int nl = 0, i, w = 0, h = 0, layers = 0;
-    char psdpath[MAX_PATH];
-    HANDLE of;
-    { char sq[MAX_PATH]; path_squeeze(src, sq, MAX_PATH); lstrcpynA((char *)src, sq, MAX_PATH); }
+    HANDLE fh, of = INVALID_HANDLE_VALUE;
+    DWORD size = 0, got = 0, pos = 0, lstart = 0, llen = 0;
+    char *buf = 0;
+    int w = 0, h = 0, layers = 0;
+    char psdpath[MAX_PATH], src_clean[MAX_PATH];
+    char h0[MAX_PATH], h1[512], h2[256], h3[512], h4[512];
+    char hit[MAX_PATH];
+    DWORD body_pos;
+    WBUF wb;
+    unsigned long sz = 0xFFFFFFFF, tm = 0;
+    int (*nl)(const char *, DWORD, DWORD *, DWORD *, DWORD *);
+
+    if (!src || !out || outsz <= 0) return 0;
+    path_squeeze(src, src_clean, MAX_PATH);
+    src = src_clean;
+
     fh = CreateFileA(src, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
     if (fh == INVALID_HANDLE_VALUE) return 0;
     size = GetFileSize(fh, 0);
-    if (size == 0 || size > 8 * 1024 * 1024) { CloseHandle(fh); return 0; }
-    buf = (char *)VirtualAlloc(0, size + 1, MEM_COMMIT, PAGE_READWRITE);
+    if (size == 0 || size > 32 * 1024 * 1024) { CloseHandle(fh); return 0; }
+    {
+        FILETIME ft;
+        if (GetFileTime(fh, 0, 0, &ft)) tm = ft.dwLowDateTime;
+    }
+    sz = size;
+    buf = (char *)VirtualAlloc(0, size + 2, MEM_COMMIT, PAGE_READWRITE);
     if (!buf) { CloseHandle(fh); return 0; }
     ReadFile(fh, buf, size, &got, 0);
     CloseHandle(fh);
     buf[got] = 0;
 
-    /* 切行 */
-    lines[nl++] = buf;
-    for (i = 0; i < (int)got && nl < 4095; i++) {
-        if (buf[i] == '\r' && i + 1 < (int)got && buf[i + 1] == '\n') {
-            buf[i] = 0; buf[i + 1] = 0;
-            lines[nl++] = buf + i + 2;
-            i++;
-        }
-    }
-    if (nl < 7) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
-    if (lstrcmpA(lines[2], "39550 0 0 0") != 0 && strncmp(lines[2], "39550", 5) != 0) {
-        VirtualFree(buf, 0, MEM_RELEASE);
-        return 0;                     /* 不是 99 工程 */
-    }
+    /* 换行模式：整个文件一个 CRLF 都没有才按宽松模式（LF/CR）切；
+       否则严格按 CRLF 切，单独的 CR/LF 原样保留（99 版工程里有大量孤立 CR）。 */
+    nl = has_crlf(buf, got) ? next_line_crlf : next_line_lf;
 
-    /* PSD 路径：原样 → 同目录多种猜测（gxwj_find_psd） */
-    lstrcpynA(psdpath, lines[0], MAX_PATH);
-    if (GetFileAttributesA(psdpath) == INVALID_FILE_ATTRIBUTES) {
-        char pdir[MAX_PATH], hit[MAX_PATH];
-        const char *q0 = src, *b0 = src;
-        while (*q0) { if (*q0 == '\\' || *q0 == '/') b0 = q0 + 1; q0++; }
-        lstrcpynA(pdir, src, (int)(b0 - src) + 1);
-        if (gxwj_find_psd(pdir, lines[0], hit)) {
-            note("GXWJ: PSD 自动定位 %s -> %s", lines[0], hit);
-            lstrcpynA(psdpath, hit, MAX_PATH);
+    /* 取前 5 行（0..4）；第 6 行（索 5，99 独有数值）会被丢弃 */
+    if (!nl(buf, got, &pos, &lstart, &llen) || llen >= MAX_PATH) goto fail;
+    memcpy(h0, buf + lstart, llen); h0[llen] = 0;
+    if (!nl(buf, got, &pos, &lstart, &llen) || llen >= sizeof(h1)) goto fail;
+    memcpy(h1, buf + lstart, llen); h1[llen] = 0;
+    if (!nl(buf, got, &pos, &lstart, &llen) || llen >= sizeof(h2)) goto fail;
+    memcpy(h2, buf + lstart, llen); h2[llen] = 0;
+    if (!nl(buf, got, &pos, &lstart, &llen) || llen >= sizeof(h3)) goto fail;
+    memcpy(h3, buf + lstart, llen); h3[llen] = 0;
+    if (!nl(buf, got, &pos, &lstart, &llen) || llen >= sizeof(h4)) goto fail;
+    memcpy(h4, buf + lstart, llen); h4[llen] = 0;
+    /* 第 5 行：99 独有的大数，跳过不输出 */
+    if (!nl(buf, got, &pos, &lstart, &llen)) goto fail;
+    /* 第 6 行起是 DPI 行及后文；必须至少还有一行，否则不是完整工程 */
+    if (pos >= got) goto fail;
+    body_pos = pos;
+
+    if (lstrcmpA(h2, "39550 0 0 0") != 0 && strncmp(h2, "39550", 5) != 0) goto fail;
+
+    /* 工程文件真实路径：若曾被 ascii_alias 搬到 ok3dtemp，还原成原始长路径 */
+    {
+        char real_src[MAX_PATH];
+        char pdir[MAX_PATH];
+        char alias_written[MAX_PATH];
+
+        lstrcpynA(real_src, src, MAX_PATH);
+        if (g_alias_dst[0] && !lstrcmpiA(g_alias_dst, src) && g_alias_src[0])
+            lstrcpynA(real_src, g_alias_src, MAX_PATH);
+
+        /* 第 0 行先清洗（首尾空白/引号），再校验：存在、非目录、PSD 头可读 */
+        trim_path_line(h0);
+        lstrcpynA(psdpath, h0, MAX_PATH);
+        if (!file_exists_notdir(psdpath) || !gxwj_read_psd(psdpath, &w, &h, &layers)) {
+            path_dirname(real_src, pdir, MAX_PATH);
+            if (gxwj_find_psd(pdir, h0, real_src, hit)) {
+                note("GXWJ: PSD 自动定位 %s -> %s", h0, hit);
+                lstrcpynA(psdpath, hit, MAX_PATH);
+            }
+        }
+        /* 真实 PSD 路径太长时，转换副本的首行必须写 ASCII 别名，否则主程序读不到 */
+        if (lstrlenA(psdpath) > 96 && !is_prj_ext(psdpath)) {
+            char al[MAX_PATH];
+            lstrcpynA(alias_written, psdpath, MAX_PATH);
+            if (ascii_alias(psdpath, al, MAX_PATH)) {
+                lstrcpynA(psdpath, al, MAX_PATH);
+                note("GXWJ: PSD 路径过长，转换副本首行写别名 %s (真实 %s)", al, alias_written);
+            }
         }
     }
     if (!gxwj_read_psd(psdpath, &w, &h, &layers)) {
         note("GXWJ: 读不到 PSD 头 (%s)，放弃转换", psdpath);
-        VirtualFree(buf, 0, MEM_RELEASE);
-        return 0;
+        goto fail;
     }
 
-    /* 写转换结果：源文件没变就复用上次的产物，避免程序二次打开时文件被重写 */
-    {
-        static char gxwj_cached_src[MAX_PATH];
-        static unsigned long gxwj_cached_size, gxwj_cached_time;
-        HANDLE src2 = CreateFileA(src, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
-        unsigned long sz = 0xFFFFFFFF, tm = 0;
-        if (src2 != INVALID_HANDLE_VALUE) {
-            sz = GetFileSize(src2, 0);
-            {
-                FILETIME ft;
-                if (GetFileTime(src2, 0, 0, &ft)) tm = ft.dwLowDateTime;
-            }
-            CloseHandle(src2);
-        }
-        if (!lstrcmpiA(gxwj_cached_src, src) && sz == gxwj_cached_size &&
-            tm == gxwj_cached_time) {
-            wsprintfA(out, "%s_gxwj_conv.tw3d2", g_dir);
-            if (GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES) {
-                note("GXWJ: 复用上次转换结果 %s", out);
-                VirtualFree(buf, 0, MEM_RELEASE);
-                return 1;
-            }
-        }
-        gxwj_cached_size = sz;
-        gxwj_cached_time = tm;
-        lstrcpynA(gxwj_cached_src, src, MAX_PATH);
+    /* 源文件没变就复用上次的产物（产物可能在 %TEMP%，必须记住真实路径） */
+    if (gxwj_cached_src[0] && gxwj_cached_out[0] && !lstrcmpiA(gxwj_cached_src, src) &&
+        sz == gxwj_cached_size && tm == gxwj_cached_time &&
+        GetFileAttributesA(gxwj_cached_out) != INVALID_FILE_ATTRIBUTES) {
+        lstrcpynA(out, gxwj_cached_out, outsz);
+        note("GXWJ: 复用上次转换结果 %s", out);
+        VirtualFree(buf, 0, MEM_RELEASE);
+        return 1;
     }
-    wsprintfA(out, "%s_gxwj_conv.tw3d2", g_dir);
-    of = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, 0, 0);
+
+    if (!rt_temp_path("gxwj_conv.tw3d2", out, outsz)) goto fail;
+    of = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0, CREATE_ALWAYS, 0, 0);
     if (of == INVALID_HANDLE_VALUE) {
         char tmp[MAX_PATH];
-        GetTempPathA(MAX_PATH, tmp);
-        lstrcatA(tmp, "ok3d_gxwj_conv.tw3d2");
-        of = CreateFileA(tmp, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, 0, 0);
-        if (of != INVALID_HANDLE_VALUE) lstrcpynA(out, tmp, MAX_PATH);
+        if (rt_temp_path("ok3d_gxwj_conv.tw3d2", tmp, MAX_PATH)) {
+            of = CreateFileA(tmp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0, CREATE_ALWAYS, 0, 0);
+            if (of != INVALID_HANDLE_VALUE) lstrcpynA(out, tmp, MAX_PATH);
+        }
     }
-    if (of == INVALID_HANDLE_VALUE) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+    if (of == INVALID_HANDLE_VALUE) goto fail;
 
     { char squeezed[MAX_PATH]; path_squeeze(psdpath, squeezed, MAX_PATH); lstrcpynA(psdpath, squeezed, MAX_PATH); }
-    #define WLINE(p) WriteFile(of, (p), lstrlenA(p), &got, 0); WriteFile(of, "\r\n", 2, &got, 0)
-    WLINE(psdpath);                       /* 0 路径 */
-    WLINE(lines[1]);                      /* 1 参数 */
-    { char t[128]; wsprintfA(t, "99100 %d %d %d", layers, w, h); WLINE(t); }
-    WLINE(lines[3]);                      /* 3 banner1 */
-    WLINE(lines[4]);                      /* 4 banner2 */
-    WLINE("Author: ");                    /* 5 作者 */
+
+    wb_init(&wb, of);
+    wb_line(&wb, psdpath, lstrlenA(psdpath));          /* 0 路径 */
+    wb_line(&wb, h1, lstrlenA(h1));                    /* 1 参数 */
+    { char t[128];
+      wsprintfA(t, "99100 %d %d %d", layers, w, h);
+      wb_line(&wb, t, lstrlenA(t)); }                  /* 2 标记+层数+宽高 */
+    wb_line(&wb, h3, lstrlenA(h3));                    /* 3 banner1 */
+    wb_line(&wb, h4, lstrlenA(h4));                    /* 4 banner2 */
+    wb_line(&wb, "Author: ", 8);                      /* 5 作者 */
     { char t[64]; SYSTEMTIME st;
       GetLocalTime(&st);
       wsprintfA(t, "%d/%d/%d %d:%02d:%02d", st.wYear, st.wMonth, st.wDay,
                 st.wHour, st.wMinute, st.wSecond);
-      WLINE(t); }                         /* 6 保存时间 */
-    for (i = 6; i < nl; i++) {            /* 7+ DPI 行及其后 */
-        if (i == nl - 1 && lines[i][0] == 0) break;
-        WLINE(lines[i]);
+      wb_line(&wb, t, lstrlenA(t)); }                  /* 6 保存时间 */
+
+    /* 7+ DPI 行及其后：按行重写为 CRLF，不受行数上限约束 */
+    pos = body_pos;
+    while (nl(buf, got, &pos, &lstart, &llen)) {
+        if (llen == 0 && pos >= got) break;            /* 末尾空行不写出 */
+        wb_line(&wb, buf + lstart, llen);
     }
-    #undef WLINE
-    CloseHandle(of);
+    wb_flush(&wb);
+    {
+        int bad = wb.bad;
+        wb_free(&wb);
+        CloseHandle(of);
+        if (bad) { note("GXWJ: 写 %s 失败", out); goto fail; }
+    }
+
+    gxwj_cached_size = sz;
+    gxwj_cached_time = tm;
+    lstrcpynA(gxwj_cached_src, src, MAX_PATH);
+    lstrcpynA(gxwj_cached_out, out, MAX_PATH);
+    lstrcpynA(g_rt_gxwj, out, MAX_PATH);
+
     VirtualFree(buf, 0, MEM_RELEASE);
     note("GXWJ: %s -> %s (层=%d %dx%d)", src, out, layers, w, h);
     return 1;
+
+fail:
+    gxwj_cached_src[0] = 0;
+    gxwj_cached_out[0] = 0;
+    VirtualFree(buf, 0, MEM_RELEASE);
+    return 0;
 }
 
 
@@ -1343,7 +2219,7 @@ static int psd_layers_guard(const char *name)
         "把图层数降到 40 以内再导入。";
     char msg[512];
     int layers = 0;
-    if (!psd_count_layers(name, &layers)) return 0;
+    if (!psd_count_layers(name, &layers) || layers <= 40) return 0;
     wsprintfA(msg, warn, layers);
     MessageBoxA(0, msg, "图层数超出程序上限", MB_OK | MB_ICONWARNING);
     note("PSD guard: %s 有 %d 层 > 40，已拦截", name, layers);
@@ -1352,85 +2228,143 @@ static int psd_layers_guard(const char *name)
 
 
 /* ================= 工程文件 PSD 路径自动修复 ================= */
+/* 修复副本缓存：源路径/大小/时间 → 副本路径，避免重复读写同一个失效工程 */
+static char tw3d2_cached_src[MAX_PATH];
+static char tw3d2_cached_out[MAX_PATH];
+static unsigned long tw3d2_cached_size, tw3d2_cached_time;
+
 static int tw3d2_fix_psd(const char *prj, char *out, int outsz)
 {
-    HANDLE fh;
-    DWORD got = 0, size;
+    HANDLE fh, of = INVALID_HANDLE_VALUE;
+    DWORD got = 0, size = 0;
     char *buf, line1[MAX_PATH], dir[MAX_PATH], cand[MAX_PATH];
-    const char *b = prj, *q = prj;
-    int i, len1;
-    WIN32_FIND_DATAA fd;
-    HANDLE hs;
-    int found = 0;
+    int len1, has_lone_lf = 0, need_fix = 0;
+    unsigned long sz = 0xFFFFFFFF, tm = 0;
+    WBUF wb;
+    int (*nl)(const char *, DWORD, DWORD *, DWORD *, DWORD *);
 
+    if (!prj || !out || outsz <= 0) return 0;
     fh = CreateFileA(prj, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0);
     if (fh == INVALID_HANDLE_VALUE) return 0;
     size = GetFileSize(fh, 0);
-    if (size == 0 || size > 4 * 1024 * 1024) { CloseHandle(fh); return 0; }
+    if (size == 0 || size > 32 * 1024 * 1024) { CloseHandle(fh); return 0; }
+    {
+        FILETIME ft;
+        if (GetFileTime(fh, 0, 0, &ft)) tm = ft.dwLowDateTime;
+    }
+    sz = size;
     buf = (char *)VirtualAlloc(0, size + 2, MEM_COMMIT, PAGE_READWRITE);
     if (!buf) { CloseHandle(fh); return 0; }
     ReadFile(fh, buf, size, &got, 0);
     CloseHandle(fh);
     buf[got] = 0;
 
+    /* 换行模式：整个文件一个 CRLF 都没有才按宽松模式（LF/CR）切；
+       否则严格按 CRLF 切，单独的 CR/LF 原样保留（99 版工程里有大量孤立 CR）。 */
+    nl = has_crlf(buf, got) ? next_line_crlf : next_line_lf;
+
     len1 = 0;
     while (len1 < (int)got && buf[len1] != '\r' && buf[len1] != '\n') len1++;
     if (len1 <= 0 || len1 >= MAX_PATH) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
     memcpy(line1, buf, len1); line1[len1] = 0;
-    if (GetFileAttributesA(line1) != INVALID_FILE_ATTRIBUTES) {
-        VirtualFree(buf, 0, MEM_RELEASE);
-        return 0;                       /* PSD 存在，不动 */
-    }
+    trim_path_line(line1);
+    if (!line1[0]) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
 
-    /* 工程所在目录 */
-    while (*q) { if (*q == '\\' || *q == '/') b = q + 1; q++; }
-    lstrcpynA(dir, prj, (int)(b - prj) + 1);
-
-    /* 1) 同名 .psd */
+    /* 工程真实路径与所在目录：若被 ascii_alias 搬到 ok3dtemp，还原原始长路径 */
     {
-        const char *lb = line1, *r = line1;
-        while (*r) { if (*r == '\\' || *r == '/') lb = r + 1; r++; }
-        lstrcpynA(cand, dir, MAX_PATH - 8);
-        lstrcatA(cand, lb);
-        if (lstrlenA(cand) <= 4 || lstrcmpiA(cand + lstrlenA(cand) - 4, ".psd") != 0) {
-            lstrcatA(cand, ".psd");
-        }
-        if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) found = 1;
-    }
-    /* 2) 目录里只有一个 .psd 就用它 */
-    if (!found) {
-        wsprintfA(cand, "%s*.psd", dir);
-        hs = FindFirstFileA(cand, &fd);
-        if (hs != INVALID_HANDLE_VALUE) {
-            int n = 0;
-            char only[MAX_PATH];
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                    n++;
-                    lstrcpynA(only, dir, MAX_PATH - 8);
-                    lstrcatA(only, fd.cFileName);
-                }
-            } while (FindNextFileA(hs, &fd));
-            FindClose(hs);
-            if (n == 1) { lstrcpynA(cand, only, MAX_PATH); found = 1; }
+        char real_prj[MAX_PATH];
+        lstrcpynA(real_prj, prj, MAX_PATH);
+        if (g_alias_dst[0] && !lstrcmpiA(g_alias_dst, prj) && g_alias_src[0])
+            lstrcpynA(real_prj, g_alias_src, MAX_PATH);
+        path_dirname(real_prj, dir, MAX_PATH);
+
+        if (file_exists_notdir(line1)) {
+            lstrcpynA(cand, line1, MAX_PATH);
+            need_fix = 0;                    /* PSD 本来就存在，不必寻图 */
+        } else {
+            /* 复用 gxwj_find_psd：原样同名 → 工程同名 → 主干模糊 → 目录唯一 */
+            if (!gxwj_find_psd(dir, line1, real_prj, cand)) {
+                note("tw3d2: %s 里写的 PSD 不存在（%s），同目录也没找到对应文件", prj, line1);
+                VirtualFree(buf, 0, MEM_RELEASE);
+                return 0;
+            }
+            need_fix = 1;
         }
     }
-    if (!found) {
-        note("tw3d2: %s 里写的 PSD 不存在（%s），同目录也没找到对应文件", prj, line1);
+    { char squeezed[MAX_PATH]; path_squeeze(cand, squeezed, MAX_PATH); lstrcpynA(cand, squeezed, MAX_PATH); }
+
+    /* 真实 PSD 路径太长：修复副本首行必须写 ASCII 别名，否则主程序读不到 */
+    if (lstrlenA(cand) > 96 && !is_prj_ext(cand)) {
+        char al[MAX_PATH];
+        if (ascii_alias(cand, al, MAX_PATH)) {
+            lstrcpynA(cand, al, MAX_PATH);
+            need_fix = 1;
+            note("tw3d2: PSD 路径过长，修复副本首行写别名 %s", al);
+        }
+    }
+    if (!need_fix) {
+        clear_alias_state();             /* PSD 既存在又不需要别名，旧的别名状态已过期 */
         VirtualFree(buf, 0, MEM_RELEASE);
         return 0;
     }
 
-    /* 写修复副本：替换第一行 */
-    wsprintfA(out, "%s_psdfix.tw3d2", g_dir);
-    {
-        HANDLE of = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS, 0, 0);
-        DWORD wr = 0;
-        if (of == INVALID_HANDLE_VALUE) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
-        WriteFile(of, cand, lstrlenA(cand), &wr, 0);
-        WriteFile(of, buf + len1, got - len1, &wr, 0);
-        CloseHandle(of);
+    /* 源码/目标都没变就直接复用上次修复副本 */
+    if (tw3d2_cached_src[0] && tw3d2_cached_out[0] && !lstrcmpiA(tw3d2_cached_src, prj) &&
+        sz == tw3d2_cached_size && tm == tw3d2_cached_time &&
+        GetFileAttributesA(tw3d2_cached_out) != INVALID_FILE_ATTRIBUTES) {
+        lstrcpynA(out, tw3d2_cached_out, outsz);
+        note("tw3d2: 复用修复副本 %s", out);
+        VirtualFree(buf, 0, MEM_RELEASE);
+        return 1;
     }
+
+    if (!rt_temp_path("psdfix.tw3d2", out, outsz)) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+    of = CreateFileA(out, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0, CREATE_ALWAYS, 0, 0);
+    if (of == INVALID_HANDLE_VALUE) {
+        char tmp[MAX_PATH];
+        if (rt_temp_path("ok3d_psdfix.tw3d2", tmp, MAX_PATH)) {
+            of = CreateFileA(tmp, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, 0, CREATE_ALWAYS, 0, 0);
+            if (of != INVALID_HANDLE_VALUE) lstrcpynA(out, tmp, MAX_PATH);
+        }
+    }
+    if (of == INVALID_HANDLE_VALUE) { VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+
+    /* 只有整个尾文一个 CRLF 都没有（编辑器改成了纯 LF）才需要重建换行；
+       否则原文原样搬移，一个字节不改，确保既有 CRLF 工程零回归。 */
+    has_lone_lf = !has_crlf(buf + len1, got - (DWORD)len1);
+
+    wb_init(&wb, of);
+    wb_put(&wb, cand, lstrlenA(cand));
+    if (!has_lone_lf) {
+        /* 原文已是 CRLF：直接原样搬移尾部，一个字节不改 */
+        wb_put(&wb, buf + len1, got - (DWORD)len1);
+    } else {
+        DWORD pos = (DWORD)len1, lstart = 0, llen = 0;
+        /* 第一行已被 cand 替换，补回一个标准 CRLF */
+        wb_put(&wb, "\r\n", 2);
+        /* 跳过原文件里第一行自己的换行符 */
+        if (pos < got && (buf[pos] == '\r' || buf[pos] == '\n')) {
+            pos += (buf[pos] == '\r' && pos + 1 < got && buf[pos + 1] == '\n') ? 2 : 1;
+        }
+        while (nl(buf, got, &pos, &lstart, &llen)) {
+            if (llen == 0 && pos >= got) break;
+            wb_line(&wb, buf + lstart, llen);
+        }
+    }
+    wb_flush(&wb);
+    {
+        int bad = wb.bad;
+        wb_free(&wb);
+        CloseHandle(of);
+        if (bad) { note("tw3d2: 写 %s 失败", out); VirtualFree(buf, 0, MEM_RELEASE); return 0; }
+    }
+
+    tw3d2_cached_size = sz;
+    tw3d2_cached_time = tm;
+    lstrcpynA(tw3d2_cached_src, prj, MAX_PATH);
+    lstrcpynA(tw3d2_cached_out, out, MAX_PATH);
+    lstrcpynA(g_rt_psdfix, out, MAX_PATH);
+
     note("tw3d2: PSD 路径修复 %s -> %s（工程 %s）", line1, cand, prj);
     VirtualFree(buf, 0, MEM_RELEASE);
     return 1;
@@ -1441,6 +2375,16 @@ static HANDLE WINAPI e_cfa(LPCSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRI
 {
     char p[MAX_PATH];
     HANDLE h;
+    /* 104.ini 防护：zu06 命中该文件后会读计数并回写，进而尝试写 Program Files。
+       重定向到 NUL 并返回有效句柄：绝不能返回 INVALID_HANDLE_VALUE，
+       否则 zu06 0x4A2B91 的 _IOTest 会抛 EInOutError 中断整个 readpsd。 */
+    if (is_trap_104_ini(name)) {
+        note("TRAP redirect 104.ini -> NUL");
+        return o_cfa ? o_cfa("NUL", acc, FILE_SHARE_READ | FILE_SHARE_WRITE, sa,
+                             OPEN_EXISTING, 0, NULL)
+                     : CreateFileA("NUL", acc, FILE_SHARE_READ | FILE_SHARE_WRITE, sa,
+                                   OPEN_EXISTING, 0, NULL);
+    }
     if (cap_io() && is_dongle_path(name)) {
         /* 设备路径直通真狗；普通文件仍要走 gxwj 转换/路径修复 */
         note("CAP cfa(dev) %s acc=%08lX share=%lX disp=%lu", name, acc, share, disp);
@@ -1461,31 +2405,115 @@ static HANDLE WINAPI e_cfa(LPCSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRI
     }
     if (name) {                       /* tw3d2_fix_psd: 工程里 PSD 路径失效时自动修复 */
         int l3 = lstrlenA(name);
-        if ((l3 > 6 && lstrcmpiA(name + l3 - 6, ".tw3d2") == 0) ||
-            (l3 > 5 && lstrcmpiA(name + l3 - 5, ".tw3d") == 0)) {
-            char fixed[MAX_PATH];
-            if (tw3d2_fix_psd(name, fixed, MAX_PATH)) {
-                HANDLE hf2 = o_cfa(fixed, GENERIC_READ | GENERIC_WRITE,
-                                   FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
-                if (hf2 != INVALID_HANDLE_VALUE) {
-                    note("tw3d2: 打开修复后的工程 %s", fixed);
-                    return hf2;
+        int is_tw = (l3 > 6 && lstrcmpiA(name + l3 - 6, ".tw3d2") == 0) ||
+                    (l3 > 5 && lstrcmpiA(name + l3 - 5, ".tw3d") == 0);
+        int is_gx = l3 > 5 && lstrcmpiA(name + l3 - 5, ".gxwj") == 0;
+        /* 我们自己的中间产物一律不拦截，否则会自我递归 */
+        int is_own = ends_with_i(name, "_psdfix.tw3d2") || ends_with_i(name, "ok3d_psdfix.tw3d2") ||
+                     ends_with_i(name, "_gxwj_conv.tw3d2") || ends_with_i(name, "ok3d_gxwj_conv.tw3d2");
+        /* 只有“打开来读”才需要重定向；写/覆盖必须直通原文件 */
+        int is_prj_read = (disp == OPEN_EXISTING) && ((acc & (GENERIC_READ | FILE_READ_DATA)) != 0);
+
+        if (!is_own && (is_tw || is_gx)) {
+            if (!is_prj_read) {
+                /* 写回工程：先定下真正的写入目标，绝不落到缓存目录 */
+                char target[MAX_PATH];
+                char clean[MAX_PATH];
+                path_squeeze(name, clean, MAX_PATH);
+                lstrcpynA(target, name, MAX_PATH);
+
+                if (is_tw) {
+                    if (g_saveas_expect[0] && !lstrcmpiA(g_saveas_expect, name)) {
+                        /* 用户在另存为框里显式选了这个名字，照办 */
+                        lstrcpynA(g_cur_prj_path, name, MAX_PATH);
+                        g_saveas_expect[0] = 0;
+                        note("prj write (saveas): %s", name);
+                    } else if (g_cur_prj_path[0] && lstrcmpiA(name, g_cur_prj_path) != 0) {
+                        /* Ctrl+S 不弹框，名字是导 PSD 时被污染出来的，覆盖用户真正打开的工程 */
+                        lstrcpynA(target, g_cur_prj_path, MAX_PATH);
+                        note("prj write redirect (cur_prj): %s -> %s", name, target);
+                    } else {
+                        char redir[MAX_PATH];
+                        if (match_alias_derived_path(name, redir, MAX_PATH)) {
+                            lstrcpynA(target, redir, MAX_PATH);
+                            lstrcpynA(g_cur_prj_path, redir, MAX_PATH);
+                            note("prj write redirect (alias): %s -> %s", name, target);
+                        } else if (!g_cur_prj_path[0]) {
+                            lstrcpynA(g_cur_prj_path, name, MAX_PATH);
+                        }
+                    }
+                }
+
+                /* 目标马上要被覆盖，旧的修复副本必须作废 */
+                if (tw3d2_cached_src[0] &&
+                    (!lstrcmpiA(tw3d2_cached_src, name) || !lstrcmpiA(tw3d2_cached_src, clean) ||
+                     !lstrcmpiA(tw3d2_cached_src, target)))
+                    tw3d2_cached_src[0] = 0;
+                if (gxwj_cached_src[0] &&
+                    (!lstrcmpiA(gxwj_cached_src, name) || !lstrcmpiA(gxwj_cached_src, clean)))
+                    gxwj_cached_src[0] = 0;
+
+                h = o_cfa ? o_cfa(target, acc, share, sa, disp, flags, tmpl)
+                          : CreateFileA(target, acc, share, sa, disp, flags, tmpl);
+                if (h != INVALID_HANDLE_VALUE) {
+                    if (is_tw) track_prj_handle(h, target);
+                    note("prj write passthrough: %s", target);
+                } else {
+                    note("prj write failed: %s (err=%lu)", target, GetLastError());
+                }
+                return h;
+            }
+
+            /* 读分支：先把“当前打开的是哪个工程”记住 */
+            if (is_tw) {
+                if (g_open_prj_cand[0] && !lstrcmpiA(name, g_open_prj_cand)) {
+                    lstrcpynA(g_cur_prj_path, g_open_prj_cand, MAX_PATH);
+                    g_open_prj_cand[0] = 0;
+                    note("prj open tracked: %s", g_cur_prj_path);
+                }
+            } else {
+                g_cur_prj_path[0] = 0;                           /* .gxwj 只读兼容，保存应另存 */
+                g_open_prj_cand[0] = 0;
+            }
+
+            if (is_tw) {
+                char fixed[MAX_PATH];
+                if (tw3d2_fix_psd(name, fixed, MAX_PATH)) {
+                    HANDLE hf2 = o_cfa(fixed, GENERIC_READ | GENERIC_WRITE,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, 0, 0);
+                    if (hf2 != INVALID_HANDLE_VALUE) {
+                        note("tw3d2: 打开修复后的工程 %s", fixed);
+                        return hf2;
+                    }
+                }
+            } else if (cfg_on("gxwj", 1, "_gxwj.txt")) {
+                char conv[MAX_PATH];
+                if (gxwj_convert(name, conv, MAX_PATH)) {
+                    /* GXWJ open safe: 只用只读+共享+OPEN_EXISTING，绝不截断程序正在读的文件 */
+                    HANDLE hc = o_cfa(conv, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      0, OPEN_EXISTING, 0, 0);
+                    note("GXWJ open safe: %s -> %p", conv, hc);
+                    return hc;
                 }
             }
         }
     }
-    if (name && cfg_on("gxwj", 1, "_gxwj.txt")) {
-        int len = lstrlenA(name);
-        if (len > 5 && lstrcmpiA(name + len - 5, ".gxwj") == 0) {
-            char conv[MAX_PATH];
-            if (gxwj_convert(name, conv, MAX_PATH)) {
-                /* GXWJ open safe: 只用只读+共享+OPEN_EXISTING，绝不截断程序正在读的文件 */
-                HANDLE hc = o_cfa(conv, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                  0, OPEN_EXISTING, 0, 0);
-                note("GXWJ open safe: %s -> %p", conv, hc);
-                return hc;
-            }
+
+    /* 读普通文件时，若别名派生路径不存在就切回真实路径（导出/预览会摸这里） */
+    if (name && !(acc & GENERIC_WRITE) && disp == OPEN_EXISTING && !is_prj_ext(name)) {
+        char redir[MAX_PATH];
+        if (match_alias_derived_path(name, redir, MAX_PATH) &&
+            !file_exists_notdir(name) && file_exists_notdir(redir)) {
+            note("alias read fallback: %s -> %s", name, redir);
+            lstrcpynA(p, redir, MAX_PATH);
+            return o_cfa ? o_cfa(p, acc, share, sa, disp, flags, tmpl)
+                         : CreateFileA(p, acc, share, sa, disp, flags, tmpl);
         }
+    }
+
+    if (is_myusbkey_path(name)) {
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
     }
     if (is_dongle_path(name)) {
         if (cfg_on("gate_map", 0, "_gate_map.txt")) {
@@ -1495,26 +2523,38 @@ static HANDLE WINAPI e_cfa(LPCSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRI
             HMODULE hm = NULL;
             if (GetModuleHandleExA(0x6, (LPCSTR)ret, &hm) && hm &&
                 GetModuleFileNameA(hm, path, MAX_PATH)) {
-                const char *q = path;
-                b = path;
-                while (*q) { if (*q == '\\' || *q == '/') b = q + 1; q++; }
+                b = path_basename(path);
             }
             note("GATE[%s+%X] open %s", b, (unsigned)((char *)ret - (char *)hm), name);
         }
-        lstrcpyA(p, g_dir);
-        lstrcatA(p, "_dongle_dev.bin");
+        if (!rt_temp_path("dongle_dev.bin", p, MAX_PATH)) {
+            lstrcpyA(p, "C:\\ok3dtemp\\");
+            lstrcatA(p, "dongle_dev.bin");
+        }
+        if (!g_rt_dev[0]) lstrcpynA(g_rt_dev, p, MAX_PATH);
         h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE,
-                        FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                         OPEN_EXISTING, 0, 0);
         if (h == INVALID_HANDLE_VALUE) {
             make_dev_file();
             h = CreateFileA(p, GENERIC_READ | GENERIC_WRITE,
-                            FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                             OPEN_EXISTING, 0, 0);
         }
         g_dev = h;
         g_pos = 0;
-        if (g_ndev < 24) g_devs[g_ndev++] = h;
+        if (h != INVALID_HANDLE_VALUE) {
+            int k, placed = 0;
+            for (k = 0; k < g_ndev; k++) if (g_devs[k] == h) { placed = 1; break; }
+            if (!placed) {
+                if (g_ndev < 64) {
+                    g_devs[g_ndev++] = h;
+                } else {
+                    g_devs[g_dev_next] = h;
+                    g_dev_next = (g_dev_next + 1) % 64;
+                }
+            }
+        }
         note("EMU open device <- %s -> %p", name, h);
         return h;
     }
@@ -1528,7 +2568,8 @@ static HANDLE WINAPI e_cfa(LPCSTR name, DWORD acc, DWORD share, LPSECURITY_ATTRI
             note("cfa %s", name);
         }
     }
-    h = o_cfa(name, acc, share, sa, disp, flags, tmpl);
+    h = o_cfa ? o_cfa(name, acc, share, sa, disp, flags, tmpl)
+              : CreateFileA(name, acc, share, sa, disp, flags, tmpl);
     if ((acc & GENERIC_WRITE) && h != INVALID_HANDLE_VALUE)
         track_tif_handle(h, name);
     return h;
@@ -1653,19 +2694,121 @@ static BOOL WINAPI e_dio(HANDLE h, DWORD code, LPVOID in, DWORD inlen, LPVOID ou
                 return TRUE;
             }
             if (dtl == 501 && addr == 0x000A) {
-                int idx = 5;
-                if (g_last_cmd_addr == 0x001A) idx = 5;
-                else if (g_last_cmd_addr == 0x003A) idx = 24;
-                else if (g_last_cmd_addr == 0x002A) {
-                    static const int tbl_2a[4] = {30, 36, 42, 48};
-                    unsigned k2a = (g_cnt_002a > 0) ? (g_cnt_002a - 1) : 0;
-                    if (k2a > 3) k2a = 3;
-                    idx = tbl_2a[k2a];
-                } else if (g_last_cmd_addr == 0x00C2) idx = 54;
-                else if (g_last_cmd_addr == 0x0012) idx = 66;
-                memcpy(b, g_rp[idx].data, 501);
+                if (g_last_cmd_addr == 0x001A) {
+                    static const unsigned char magic4[16] = {
+                        0x7B,0x00,0x00,0x00, 0x7B,0x00,0x00,0x00,
+                        0x7B,0x00,0x00,0x00, 0x7B,0x00,0x00,0x00
+                    };
+                    memcpy(b, g_rec, 496);
+                    memcpy(b, magic4, 16);
+                    b[496] = 0xFB; b[497] = 0; b[498] = 0; b[499] = 0; b[500] = 0;
+                    note("EMU dyn R cmd=001A (echo+4x7B)");
+                } else if (g_last_cmd_addr == 0x002A) {
+                    DWORD d0 = 0, d1 = 0, nlayers = 0;
+                    double w_in = 0.0, h_in = 0.0, scale = 0.0;
+                    memcpy(b, g_rec, 496);
+                    memcpy(&d0, g_rec + 0, 4);
+                    memcpy(&d1, g_rec + 4, 4);
+                    memcpy(&nlayers, g_rec + 8, 4);
+                    memcpy(&w_in, g_rec + 32, 8);
+                    memcpy(&h_in, g_rec + 40, 8);
+                    memcpy(&scale, g_rec + 48, 8);
+                    {
+                        DWORD nm1 = (nlayers > 0) ? (nlayers - 1) : 0;
+                        memcpy(b + 16, &nlayers, 4);
+                        memcpy(b + 20, &nm1, 4);
+                        memcpy(b + 24, &d1, 4);
+                        memcpy(b + 28, &d0, 4);
+                        memcpy(b + 72, &scale, 8);
+                        memcpy(b + 80, &h_in, 8);
+                        memcpy(b + 88, &w_in, 8);
+                    }
+                    b[496] = 0xFB; b[497] = 0; b[498] = 0; b[499] = 0; b[500] = 0;
+                    note("EMU dyn R cmd=002A N=%lu w=%.4f h=%.4f", (unsigned long)nlayers, w_in, h_in);
+                } else if (g_last_cmd_addr == 0x0012) {
+                    double xdpi = 0.0, lpi = 0.0, w_in = 0.0, h_in = 0.0;
+                    double one = 1.0, x1 = 0.0, x2 = 0.0;
+                    memcpy(b, g_rec, 496);
+                    memcpy(&xdpi, g_rec + 32, 8);
+                    memcpy(&lpi,  g_rec + 40, 8);
+                    memcpy(&w_in, g_rec + 48, 8);
+                    memcpy(&h_in, g_rec + 56, 8);
+                    x1 = w_in * lpi;
+                    x2 = h_in * xdpi;
+                    memcpy(b + 64, &one, 8);
+                    memcpy(b + 72, &x1,  8);
+                    memcpy(b + 80, &x2,  8);
+                    memcpy(g_last_0012_resp, b, 496);
+                    g_has_0012_resp = 1;
+                    b[496] = 0xFB; b[497] = 0; b[498] = 0; b[499] = 0; b[500] = 0;
+                    note("EMU dyn R cmd=0012 X1=%.4f X2=%.4f", x1, x2);
+                } else if (g_last_cmd_addr == 0x003A) {
+                    DWORD id_group = 1026, u3_out = 2230;
+                    double dpi = 0.0, w_px = 0.0, h_px = 0.0, w_cm = 0.0, h_cm = 0.0;
+                    char s1[51], s3[51], s5[51], cat4[160];
+                    memcpy(b, g_rec, 496);
+                    memcpy(&dpi,  g_rec + 32, 8);
+                    memcpy(&w_px, g_rec + 80, 8);
+                    memcpy(&h_px, g_rec + 88, 8);
+                    if (dpi > 0.0) {
+                        w_cm = (w_px / dpi) * 2.54;
+                        h_cm = (h_px / dpi) * 2.54;
+                    }
+                    memcpy(b + 4,  &id_group, 4);
+                    memcpy(b + 12, &u3_out,   4);
+                    memcpy(b + 48, &w_cm,     8);
+                    memcpy(b + 56, &h_cm,     8);
+                    lstrcpynA(s1, (const char *)(g_rec + 146), 50);
+                    lstrcpynA(s3, (const char *)(g_rec + 246), 50);
+                    lstrcpynA(s5, (const char *)(g_rec + 346), 50);
+                    wsprintfA(cat4, "%s%s%s", s3, s1, s5);
+                    memset(b + 296, 0, 50);
+                    lstrcpynA((char *)(b + 296), cat4, 50);
+                    b[496] = 0xFB; b[497] = 0; b[498] = 0; b[499] = 0; b[500] = 0;
+                    note("EMU dyn R cmd=003A dpi=%.2f px=%.0fx%.0f -> cm=%.4fx%.4f", dpi, w_px, h_px, w_cm, h_cm);
+                } else if (g_last_cmd_addr == 0x00C2) {
+                    DWORD u0_out = 2, u6_out = 152102405u, u7_out = 3300620147u;
+                    double dpi = 0.0, lpi = 0.0, angles = 0.0, w_px = 0.0, h_px = 0.0;
+                    double f4 = 0.0, f2 = 0.0, f3 = 0.0;
+                    char s0[51], s1[51], s2[51], s4[51], s5[51], s6[51], cat[160];
+                    memcpy(b, g_rec, 496);
+                    memcpy(&dpi,    g_rec + 32, 8);
+                    memcpy(&lpi,    g_rec + 40, 8);
+                    memcpy(&angles, g_rec + 72, 8);
+                    memcpy(&w_px,   g_rec + 80, 8);
+                    memcpy(&h_px,   g_rec + 88, 8);
+                    if (dpi > 0.0) {
+                        f4 = (w_px / dpi) * lpi;
+                        f2 = f4 * angles + 1000.0;
+                        f3 = (h_px / dpi) * lpi * angles + 2000.0;
+                    }
+                    memcpy(b + 0,  &u0_out, 4);
+                    memcpy(b + 24, &u6_out, 4);
+                    memcpy(b + 28, &u7_out, 4);
+                    memcpy(b + 48, &f2, 8);
+                    memcpy(b + 56, &f3, 8);
+                    memcpy(b + 64, &f4, 8);
+                    memcpy(b + 72, &f2, 8);
+                    memcpy(b + 80, &f3, 8);
+                    lstrcpynA(s0, (const char *)(g_rec + 96),  50);
+                    lstrcpynA(s1, (const char *)(g_rec + 146), 50);
+                    lstrcpynA(s2, (const char *)(g_rec + 196), 50);
+                    wsprintfA(cat, "%s%s%s", s1, s2, s0);
+                    memset(b + 246, 0, 50);
+                    lstrcpynA((char *)(b + 246), cat, 50);
+                    lstrcpynA(s4, (const char *)(g_rec + 296), 50);
+                    lstrcpynA(s5, (const char *)(g_rec + 346), 50);
+                    lstrcpynA(s6, (const char *)(g_rec + 396), 50);
+                    wsprintfA(cat, "%s%s%s", s6, s5, s4);
+                    memset(b + 446, 0, 50);
+                    lstrcpynA((char *)(b + 446), cat, 50);
+                    b[496] = 0xFB; b[497] = 0; b[498] = 0; b[499] = 0; b[500] = 0;
+                    note("EMU dyn R cmd=00C2 dpi=%.1f lpi=%.2f ang=%.0f px=%.0fx%.0f -> f4=%.2f", dpi, lpi, angles, w_px, h_px, f4);
+                } else {
+                    memcpy(b, g_rp[5].data, 501);
+                    note("EMU fallback R cmd=%04X idx=5", g_last_cmd_addr);
+                }
                 if (ret) *ret = 501;
-                note("EMU statereplay R cmd=%04X idx=%d", g_last_cmd_addr, idx);
                 return TRUE;
             }
             for (i = 0; i < dtl; i++) {
@@ -1709,10 +2852,10 @@ static BOOL WINAPI e_rf(HANDLE h, LPVOID buf, DWORD n, LPDWORD got, LPOVERLAPPED
             return TRUE;
         }
         if (n == 496) {
-            /* DLL-side geometry decode: answer with the captured export-session record */
-            memcpy(b, g_501resp[3], 496);
+            /* DLL-side geometry decode: prefer dynamic 0x0012 response when available */
+            memcpy(b, g_has_0012_resp ? g_last_0012_resp : g_501resp[3], 496);
             if (got) *got = 496;
-            note("EMU rf n=496 -> captured export record (pos=%lu)", g_pos);
+            note("EMU rf n=496 -> %s record (pos=%lu)", g_has_0012_resp ? "dyn-0012" : "captured", g_pos);
             g_pos += 496;
             return TRUE;
         }
@@ -1806,9 +2949,14 @@ static DWORD WINAPI e_gfs(HANDLE h, LPDWORD hi)
 
 static void patch_slot(void *base, DWORD rva, void *repl, void **save)
 {
-    void **slot = (void **)((char *)base + rva);
+    void **slot;
     DWORD old;
-    if (*save == NULL) *save = *slot;
+    if (!base) return;
+    slot = (void **)((char *)base + rva);
+    if (IsBadReadPtr(slot, sizeof(void *))) return;
+    if (*slot == repl) return;                    /* 已经是我们的桩，不必重打 */
+    if (*save == NULL) *save = *slot;             /* 首次：记下真正的原函数 */
+    if (*save == repl) return;                    /* 原指针已被污染成自己，绝不再写，防自杀递归 */
     if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
         *slot = repl;
         VirtualProtect(slot, sizeof(void *), old, &old);
@@ -1854,9 +3002,10 @@ static int WINAPI e_wsastartup(unsigned short v, void *d)
 }
 static void *WINAPI e_ghbn(const char *n)
 {
-    void *r = o_ghbn ? o_ghbn(n) : 0;
-    note("WSK gethostbyname [%s] -> %p", n ? n : "(null)", r);
-    return r;
+    /* 本程序无任何合法域名解析需求：硬阻断，不给外联留口子 */
+    note("WSK BLOCK gethostbyname [%s] -> refused", n ? n : "(null)");
+    SetLastError(11001);            /* WSAHOST_NOT_FOUND */
+    return NULL;
 }
 static unsigned int WINAPI e_sock(int a, int b, int c)
 {
@@ -1867,23 +3016,83 @@ static unsigned int WINAPI e_sock(int a, int b, int c)
 static int WINAPI e_conn(unsigned int sk, const void *addr, int len)
 {
     const unsigned char *p = (const unsigned char *)addr;
-    int r;
     char desc[64];
     if (p && len >= 8)
         wsprintfA(desc, "fam=%u port=%u ip=%u.%u.%u.%u", p[0] | (p[1] << 8),
                   (p[2] << 8) | p[3], p[4], p[5], p[6], p[7]);
-    else lstrcpyA(desc, "?"); 
-    r = o_conn ? o_conn(sk, addr, len) : -1;
-    note("WSK connect s=%u %s -> %d", sk, desc, r);
-    return r;
+    else lstrcpyA(desc, "?");
+    /* 同上：任何 connect 一律拒绝，报 WSAECONNREFUSED */
+    note("WSK BLOCK connect s=%u %s -> refused", sk, desc);
+    SetLastError(10061);            /* WSAECONNREFUSED */
+    return -1;
 }
 
-static int g_real_patched;
+/* ===== 环境暗桩防护：GetFileAttributesA / FindFirstFileA / CreateDirectoryA ===== */
+static DWORD WINAPI e_gfaa(LPCSTR name)
+{
+    if (is_trap_d20(name)) {
+        note("TRAP hide d:\\20 (GetFileAttributesA)");
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+    if (o_gfaa) return o_gfaa(name);
+    return GetFileAttributesA(name);
+}
+
+static HANDLE WINAPI e_ffa(LPCSTR spec, LPWIN32_FIND_DATAA fd)
+{
+    if (is_trap_104_ini(spec)) {
+        note("TRAP hide 104.ini (FindFirstFileA)");
+        SetLastError(ERROR_FILE_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (o_ffa) return o_ffa(spec, fd);
+    return FindFirstFileA(spec, fd);
+}
+
+static BOOL WINAPI e_cda(LPCSTR name, LPSECURITY_ATTRIBUTES sa)
+{
+    if (is_trap_d27(name)) {
+        /* 假装已建好：时间炸弹归零后会走到这里并检查是否成功 */
+        note("TRAP fake CreateDirectoryA d:\\27 -> TRUE");
+        SetLastError(ERROR_ALREADY_EXISTS);
+        return TRUE;
+    }
+    if (o_cda) return o_cda(name, sa);
+    return CreateDirectoryA(name, sa);
+}
+
+/* ===== 同步 LoadLibrary 挂钩：加载返回瞬间就把子模块 IAT 换掉，
+   彻底消灭 zu06_watch 那个 Sleep(120) 轮询窗口。 ===== */
+static int is_app_dir_module(HMODULE h);
+static void hook_loaded_module(HMODULE h);
+static void patch_zu06(HMODULE m);
+static void patch_real_module(HMODULE m);
+static int patch_imports_by_addr_ex(HMODULE m, int is_main_exe);
+
+static HMODULE WINAPI e_lla(LPCSTR name)
+{
+    HMODULE h = o_lla ? o_lla(name) : LoadLibraryA(name);
+    if (h) hook_loaded_module(h);
+    return h;
+}
+
+static HMODULE WINAPI e_llea(LPCSTR name, HANDLE file, DWORD flags)
+{
+    HMODULE h = o_llea ? o_llea(name, file, flags) : LoadLibraryExA(name, file, flags);
+    /* 只处理真正的映像加载，排除 LOAD_LIBRARY_AS_DATAFILE / AS_DATAFILE_EXCLUSIVE / AS_IMAGE_RESOURCE */
+    if (h && !(flags & (0x00000002 | 0x00000020 | 0x00000040)))
+        hook_loaded_module(h);
+    return h;
+}
+
 static void patch_real_module(HMODULE m)
 {
     char np[MAX_PATH];
-    if (!m || g_real_patched) return;
-    g_real_patched = 1;
+    if (!m) return;
+    if (InterlockedExchange(&g_real_patched, 1)) return;
+    /* 暗桩防护 / Ws2_32 阻断不受 _nopatch_real 影响，永远生效 */
+    patch_imports_by_addr_ex(m, 0);
     lstrcpyA(np, g_dir); lstrcatA(np, "_nopatch_real.txt");
     if (GetFileAttributesA(np) != INVALID_FILE_ATTRIBUTES) {
         note("EMU skip real-dll IAT patch (_nopatch_real.txt)");
@@ -2514,27 +3723,29 @@ static BOOL WINAPI e_emi(HMENU m, UINT id, UINT en)
 
 /* Version-agnostic IAT patcher: match resolved API addresses instead of RVAs.
    Works even when OriginalFirstThunk == 0 (our exe) and across builds (10.1/10.4). */
-static int patch_imports_by_addr(HMODULE m)
+static int patch_imports_by_addr_ex(HMODULE m, int is_main_exe)
 {
     IMAGE_DOS_HEADER *dos;
     IMAGE_NT_HEADERS *nt;
     IMAGE_IMPORT_DESCRIPTOR *d;
     int patched = 0;
     HMODULE k32, u32, sp, cd;
-    struct { void *addr; void *repl; void **save; } tab[16];
-    int n = 0, i;
+    struct { void *addr; void *repl; void **save; } tab[32];
+    int n = 0;
 
-    if (!m) return 0;
+    if (!m || m == g_self_mod) return 0;              /* 绝不钩自己，防无限递归 */
     dos = (IMAGE_DOS_HEADER *)m;
     if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
     nt = (IMAGE_NT_HEADERS *)((char *)m + dos->e_lfanew);
     if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+    if (!nt->OptionalHeader.DataDirectory[1].VirtualAddress) return 0;
+    if (!nt->OptionalHeader.DataDirectory[1].Size) return 0;
 
     k32 = GetModuleHandleA("kernel32.dll");
     u32 = GetModuleHandleA("user32.dll");
     sp  = GetModuleHandleA("setupapi.dll");
     cd  = GetModuleHandleA("comdlg32.dll");
-#define ADD(h, nm, fn, sv) do { void *a = h ? (void *)GetProcAddress(h, nm) : 0;         if (a) { tab[n].addr = a; tab[n].repl = (void *)(fn); tab[n].save = (void **)(sv); n++; } } while (0)
+#define ADD(h, nm, fn, sv) do { void *a = h ? (void *)GetProcAddress(h, nm) : 0;         if (a && n < 32) { tab[n].addr = a; tab[n].repl = (void *)(fn); tab[n].save = (void **)(sv); n++; } } while (0)
     ADD(k32, "CreateFileA", e_cfa, &o_cfa);
     ADD(k32, "DeviceIoControl", e_dio, &o_dio);
     ADD(k32, "ReadFile", e_rf, &o_rf);
@@ -2542,15 +3753,25 @@ static int patch_imports_by_addr(HMODULE m)
     ADD(k32, "SetFilePointer", e_sfp, &o_sfp);
     ADD(k32, "GetFileSize", e_gfs, &o_gfs);
     ADD(k32, "CloseHandle", e_ch, &o_ch);
-    ADD(u32, "EnableMenuItem", e_emi, &o_emi);
-    ADD(cd,  "GetOpenFileNameA", e_gofna, &o_gofna);
-    ADD(cd,  "GetSaveFileNameA", e_gsfn, &o_gsfn);
+    /* 环境暗桩防护（全部模块） */
+    ADD(k32, "GetFileAttributesA", e_gfaa, &o_gfaa);
+    ADD(k32, "FindFirstFileA", e_ffa, &o_ffa);
+    ADD(k32, "CreateDirectoryA", e_cda, &o_cda);
+    /* 同步挂钩：运行期新加载的本目录 DLL 也要纳管 */
+    ADD(k32, "LoadLibraryA", e_lla, &o_lla);
+    ADD(k32, "LoadLibraryExA", e_llea, &o_llea);
     ADD(sp,  "SetupDiDestroyDeviceInfoList", e_sddil, &o_sddil);
     ADD(sp,  "SetupDiGetDeviceInterfaceDetailA", e_sddida, &o_sddida);
     ADD(sp,  "SetupDiEnumDeviceInterfaces", e_sdeif, &o_sdeif);
     ADD(sp,  "SetupDiGetClassDevsA", e_sdgcd, &o_sdgcd);
     ADD(GetModuleHandleA("ws2_32.dll"), "connect", e_conn, &o_conn);
     ADD(GetModuleHandleA("ws2_32.dll"), "gethostbyname", e_ghbn, &o_ghbn);
+    if (is_main_exe) {
+        ADD(u32, "EnableMenuItem", e_emi, &o_emi);
+        ADD(cd,  "GetOpenFileNameA", e_gofna, &o_gofna);
+        ADD(cd,  "GetSaveFileNameA", e_gsfn, &o_gsfn);
+        ADD(k32, "ExitProcess", e_exit_process, &o_exit_process);
+    }
 #undef ADD
     if (!n) return 0;
 
@@ -2577,6 +3798,78 @@ static int patch_imports_by_addr(HMODULE m)
     return patched;
 }
 
+/* 模块去重登记：同一个基址只挂一次，避免新增的 LoadLibrary 钩子反复重入 */
+static volatile LONG g_hook_lock;
+static int mark_module_hooked(HMODULE m)
+{
+    int i;
+    if (!m) return 0;
+    while (InterlockedExchange(&g_hook_lock, 1)) Sleep(0);
+    for (i = 0; i < g_nhooked_mods; i++)
+        if (g_hooked_mods[i] == m) { InterlockedExchange(&g_hook_lock, 0); return 0; }
+    if (g_nhooked_mods >= 64) { InterlockedExchange(&g_hook_lock, 0); return 0; }
+    g_hooked_mods[g_nhooked_mods++] = m;
+    InterlockedExchange(&g_hook_lock, 0);
+    return 1;
+}
+
+/* 判断某个模块是否就住在程序安装目录（本目录），只对它们做全量钩 */
+static int is_app_dir_module(HMODULE h)
+{
+    char path[MAX_PATH];
+    int i, n, pl;
+    if (!h || h == g_self_mod) return 0;
+    if (h == (HMODULE)GetModuleHandleA(NULL)) return 0;     /* 主 exe 已单独处理 */
+    if (!GetModuleFileNameA(h, path, MAX_PATH)) return 0;
+    pl = lstrlenA(path);
+    n = lstrlenA(g_dir) - 1;                                 /* g_dir 以 '\\' 结尾，比较时去掉 */
+    if (n <= 0 || pl <= n) return 0;
+    for (i = 0; i < n; i++) {
+        char a = path[i], b = g_dir[i];
+        if (a >= 'A' && a <= 'Z') a += 32;
+        if (b >= 'A' && b <= 'Z') b += 32;
+        if (a != b) return 0;
+    }
+    if (path[n] != '\\') return 0;                 /* 必须是本目录直接子文件，排除 交付_10.10 这类前缀重名 */
+    return 1;
+}
+
+static void hook_loaded_module(HMODULE h)
+{
+    char path[MAX_PATH];
+    const char *base_name;
+    if (!h || h == g_self_mod) return;
+    if (!GetModuleFileNameA(h, path, MAX_PATH)) return;
+    base_name = path_basename(path);
+    /* 两个关键模块不走去重表：它们可能被卸载后重新加载，IAT 会跟着复原 */
+    if (!lstrcmpiA(base_name, "zu06.dll")) {
+        int redo = (g_zu06_patched != 0);
+        if (!redo) note("SYNC load zu06.dll base=%08lX -> patch", (unsigned long)h);
+        patch_zu06(h);
+        if (redo) {
+            int np = patch_imports_by_addr_ex(h, 0);
+            note("SYNC reload zu06.dll base=%08lX re-patched %d slots", (unsigned long)h, np);
+        }
+        return;
+    }
+    if (!lstrcmpiA(base_name, "cmyktiff2_real.dll")) {
+        int redo = (g_real_patched != 0);
+        if (!redo) note("SYNC load cmyktiff2_real.dll base=%08lX -> patch", (unsigned long)h);
+        patch_real_module(h);
+        if (redo) {
+            int np = patch_imports_by_addr_ex(h, 0);
+            note("SYNC reload cmyktiff2_real.dll base=%08lX re-patched %d slots", (unsigned long)h, np);
+        }
+        return;
+    }
+    if (!is_app_dir_module(h)) return;
+    if (!mark_module_hooked(h)) return;
+    {
+        int np = patch_imports_by_addr_ex(h, 0);
+        if (np) note("SYNC load %s base=%08lX -> %d slots", base_name, (unsigned long)h, np);
+    }
+}
+
 static void sbp_arm_checked(unsigned long va, unsigned char expect)
 {
     const unsigned char *pp = (const unsigned char *)va;
@@ -2592,11 +3885,9 @@ static void sbp_arm_checked(unsigned long va, unsigned char expect)
 void dongle_spy_install(void)
 {
     void *base;
-    char *s;
     if (InterlockedExchange(&g_done, 1)) return;
     GetModuleFileNameA(NULL, g_dir, MAX_PATH);
-    s = strrchr(g_dir, '\\');
-    if (s) s[1] = 0;
+    { int ls = path_last_sep(g_dir); if (ls >= 0) g_dir[ls + 1] = 0; }
     memcpy(g_rec, K_BLOB496, 496);
     load_dlg_lists();
     {
@@ -2609,7 +3900,7 @@ void dongle_spy_install(void)
     base = GetModuleHandleA(NULL);
     if (!base) return;
     {
-        int np = patch_imports_by_addr((HMODULE)base);
+        int np = patch_imports_by_addr_ex((HMODULE)base, 1);
         note("addr-based IAT patch: %d slots", np);
         if (np >= 6) goto imports_done;
     }
@@ -2691,7 +3982,6 @@ imports_done:
    It is loaded by the application on demand, so we watch for it and patch
    its IAT slots once it appears.  Originals are the same kernel32 entry
    points already saved by patch_real_module, so the globals are shared. */
-static int g_zu06_patched;
 
 static void log_preview_probe(void);
 
@@ -2701,18 +3991,12 @@ static void caller_tag(char *out, size_t cap)
 {
     HMODULE hm = NULL;
     char path[MAX_PATH];
-    const char *base;
     void *ret = __builtin_return_address(0);
     out[0] = '?'; out[1] = 0;
     if (GetModuleHandleExA(0x00000004 /*FROM_ADDRESS*/ | 0x00000002 /*UNCHANGED_REFCOUNT*/,
                            (LPCSTR)ret, &hm) && hm) {
         if (GetModuleFileNameA(hm, path, MAX_PATH)) {
-            base = path;
-            {
-                const char *q = path;
-                while (*q) { if (*q == '\\' || *q == '/') base = q + 1; q++; }
-            }
-            lstrcpynA(out, base, (int)cap);
+            lstrcpynA(out, path_basename(path), (int)cap);
         }
     }
 }
@@ -2779,7 +4063,9 @@ static void patch_slot_raw(void **slot, void *repl, void **save)
 {
     DWORD old;
     if (!slot) return;
+    if (*slot == repl) return;
     if (*save == NULL) *save = *slot;
+    if (*save == repl) return;              /* 原指针被污染成自己，不再写，防递归 */
     if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old)) {
         *slot = repl;
         VirtualProtect(slot, sizeof(void *), old, &old);
@@ -2831,7 +4117,16 @@ static int cfg_val(const char *key, int def)
 
 static int cfg_on(const char *key, int def, const char *marker)
 {
-    if (marker && GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES) return 1;   /* 老包兼容 */
+    if (marker && marker[0]) {
+        /* 快捷方式起始目录不对时，相对 marker 会读偏；一律拼到程序目录 */
+        if (!strchr(marker, ':') && !strchr(marker, '\\') && g_dir[0]) {
+            char full[MAX_PATH];
+            wsprintfA(full, "%s%s", g_dir, marker);
+            if (GetFileAttributesA(full) != INVALID_FILE_ATTRIBUTES) return 1;
+        } else if (GetFileAttributesA(marker) != INVALID_FILE_ATTRIBUTES) {
+            return 1;
+        }
+    }
     return cfg_val(key, def) != 0;
 }
 
@@ -3027,7 +4322,7 @@ static DWORD WINAPI cn_ui_thread(LPVOID p)
     int round;
     (void)p;
     for (round = 0; round < 6; round++) {
-        HWND w = FindWindowA("TForm1", NULL);
+        HWND w = find_own_main_window();
         if (w) {
             HMENU h;
             if (cfg_on("cn_native", 0, "_cn_native.txt"))
@@ -3156,7 +4451,7 @@ static int tabfix_last_layers = -1;
 static void tabfix_try(void)
 {
     HMODULE he = GetModuleHandleA(0);
-    HWND formw = FindWindowA("TForm1", NULL);
+    HWND formw = find_own_main_window();
     unsigned long *arrp, *arr;
     unsigned short layers;
     void *self;
@@ -3202,7 +4497,7 @@ static int selfprobe_done;
 
 static void selfprobe_tick(void)
 {
-    HWND w = FindWindowA("TForm1", NULL);
+    HWND w = find_own_main_window();
     long a, b, c;
     if (!w || selfprobe_done) return;
     a = GetWindowLongA(w, 0);
@@ -3257,17 +4552,268 @@ static int alloc_layer_strs(void)
 }
 
 
+/* ================= 缓存自动清理 =================
+   程序运行时会在各盘的 ok3dtemp（以及 3d360temp）里生成中间切片与别名副本。
+   本版策略：每次【启动】和【退出】都把这两个目录下的内容整体清空（含子目录），
+   只保留目录本身，避免与主程序 FormCreate 抢目录。
+   顶层目录名做硬校验，绝不可能删到别的路径。
+   多开时自动跳过，防止一个实例删掉另一个实例正在用的切片。 */
+
+static int has_other_psdto_instance(void)
+{
+    /* 这个精简 mingw 工具链不带 tlhelp32.h，结构体自己按 32 位布局声明（296 字节） */
+    typedef struct {
+        DWORD dwSize, cntUsage, th32ProcessID;
+        ULONG_PTR th32DefaultHeapID;
+        DWORD th32ModuleID, cntThreads, th32ParentProcessID;
+        LONG pcPriClassBase;
+        DWORD dwFlags;
+        char szExeFile[260];
+    } MY_PROCESSENTRY32;
+    typedef HANDLE (WINAPI *PF_CTH32S)(DWORD, DWORD);
+    typedef BOOL   (WINAPI *PF_P32FN)(HANDLE, MY_PROCESSENTRY32 *);
+
+    static PF_CTH32S p_snap;
+    static PF_P32FN p_first, p_next;
+    static int resolved;
+
+    HANDLE snap;
+    MY_PROCESSENTRY32 pe;
+    DWORD mypid = GetCurrentProcessId();
+    int found = 0;
+
+    if (!resolved) {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        resolved = 1;
+        if (k32) {
+            p_snap  = (PF_CTH32S)GetProcAddress(k32, "CreateToolhelp32Snapshot");
+            p_first = (PF_P32FN)GetProcAddress(k32, "Process32First");
+            p_next  = (PF_P32FN)GetProcAddress(k32, "Process32Next");
+        }
+    }
+    if (!p_snap || !p_first || !p_next) return 0;    /* 抳不到就当作单开 */
+
+    snap = p_snap(0x00000002 /*TH32CS_SNAPPROCESS*/, 0);
+    if (snap == INVALID_HANDLE_VALUE) return 0;
+    memset(&pe, 0, sizeof(pe));
+    pe.dwSize = (DWORD)sizeof(pe);
+    if (p_first(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == mypid) continue;
+            if (!lstrcmpiA(pe.szExeFile, "psdto3d101.exe")) { found = 1; break; }
+            /* 同一家族（psdto3d*.exe / 3d360*.exe）也用同一批缓存目录，必须互相避让 */
+            if (name_has_prefix_i(pe.szExeFile, "psdto3d") && ends_with_i(pe.szExeFile, ".exe")) { found = 1; break; }
+            if (name_has_prefix_i(pe.szExeFile, "3d360")   && ends_with_i(pe.szExeFile, ".exe")) { found = 1; break; }
+        } while (p_next(snap, &pe));
+    }
+    CloseHandle(snap);
+    return found;
+}
+
+/*
+   递归清空 dir 里的全部内容，但保留 dir 本身。
+   dir 必须以分隔符结尾；顶层调用（depth==0）只认 ok3dtemp / 3d360temp，
+   这是一道硬闸，任何别的路径传进来都会直接返回 0。
+   符号链接与目录联接点只摘链接，绝不递归进去删真实文件。
+*/
+static int clean_dir_contents(const char *dir, int depth)
+{
+    char pat[MAX_PATH], full[MAX_PATH], sub[MAX_PATH], base[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    int n = 0, dlen, blen;
+
+    if (!dir || !dir[0] || depth > 8) return 0;
+    dlen = lstrlenA(dir);
+    if (dlen < 2 || dlen + 8 >= MAX_PATH) return 0;
+    if (dir[dlen - 1] != '\\' && dir[dlen - 1] != '/') return 0;
+
+    if (depth == 0) {
+        lstrcpynA(base, dir, MAX_PATH);
+        blen = lstrlenA(base);
+        while (blen > 0 && (base[blen - 1] == '\\' || base[blen - 1] == '/')) base[--blen] = 0;
+        if (lstrcmpiA(path_basename(base), "ok3dtemp") != 0 &&
+            lstrcmpiA(path_basename(base), "3d360temp") != 0) return 0;
+    }
+
+    wsprintfA(pat, "%s*", dir);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        if (!lstrcmpiA(fd.cFileName, ".") || !lstrcmpiA(fd.cFileName, "..")) continue;
+        wsprintfA(full, "%s%s", dir, fd.cFileName);
+
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+                if (RemoveDirectoryA(full)) n++;      /* 只摘链接，不深入 */
+                continue;
+            }
+            SetFileAttributesA(full, FILE_ATTRIBUTE_NORMAL);
+            if (lstrlenA(full) + 2 < MAX_PATH) {
+                lstrcpynA(sub, full, MAX_PATH);
+                lstrcatA(sub, "\\");
+                n += clean_dir_contents(sub, depth + 1);
+            }
+            if (RemoveDirectoryA(full)) n++;
+            continue;
+        }
+
+        SetFileAttributesA(full, FILE_ATTRIBUTE_NORMAL);
+        if (DeleteFileA(full)) n++;
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+/* 清一个已确认存在的缓存目录，自动补尾部反斜杠 */
+static int clean_one_temp_dir(const char *path)
+{
+    char dir[MAX_PATH];
+    DWORD attr;
+    int n;
+
+    if (!path || !path[0]) return 0;
+    attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    if (!(attr & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+
+    lstrcpynA(dir, path, MAX_PATH);
+    n = lstrlenA(dir);
+    if (n + 2 >= MAX_PATH) return 0;
+    if (dir[n - 1] != '\\' && dir[n - 1] != '/') { dir[n] = '\\'; dir[n + 1] = 0; }
+    return clean_dir_contents(dir, 0);
+}
+
+/*
+   统一清理入口，启动与退出各调一次。
+   覆盖：所有固定盘/内存盘根目录的 ok3dtemp、3d360temp；
+         程序自身目录下的同名文件夹；
+         主程序真实工作目录（若它本身就叫这两个名字）。
+   只要还有同族实例在跑就整体跳过，避免互相删正在用的切片。
+*/
+static int clean_all_temp_dirs(const char *why)
+{
+    static const char *names[2] = { "ok3dtemp", "3d360temp" };
+    char path[MAX_PATH], tdir[MAX_PATH];
+    int d, k, total = 0;
+
+    if (!cfg_val("auto_clean_cache", 1)) {
+        note("cleanup[%s]: auto_clean_cache=0，保留缓存", why ? why : "?");
+        return 0;
+    }
+    if (has_other_psdto_instance()) {
+        note("cleanup[%s]: 还有同族实例在跑，缓存不动", why ? why : "?");
+        return 0;
+    }
+
+    for (d = 'C'; d <= 'Z'; d++) {
+        UINT dt;
+        wsprintfA(tdir, "%c:\\", d);
+        dt = GetDriveTypeA(tdir);
+        if (dt != 3 /*DRIVE_FIXED*/ && dt != 6 /*DRIVE_RAMDISK*/) continue;
+        for (k = 0; k < 2; k++) {
+            wsprintfA(path, "%c:\\%s", d, names[k]);
+            total += clean_one_temp_dir(path);
+        }
+    }
+
+    if (g_dir[0]) {
+        for (k = 0; k < 2; k++) {
+            wsprintfA(path, "%s%s", g_dir, names[k]);
+            total += clean_one_temp_dir(path);
+        }
+    }
+
+    if (read_exe_tempdir(tdir, MAX_PATH) && tdir[0]) {
+        int n = lstrlenA(tdir);
+        while (n > 0 && (tdir[n - 1] == '\\' || tdir[n - 1] == '/')) tdir[--n] = 0;
+        if (lstrcmpiA(path_basename(tdir), "ok3dtemp") == 0 ||
+            lstrcmpiA(path_basename(tdir), "3d360temp") == 0)
+            total += clean_one_temp_dir(tdir);
+    }
+
+    note("cleanup[%s]: 缓存共清理 %d 项", why ? why : "?", total);
+    return total;
+}
+
+/* %TEMP%\psdto3d_rt\p<PID>_<leaf>：只删进程已经死掉的残骸 */
+static void cleanup_dead_rt_temp(void)
+{
+    char base[MAX_PATH], pat[MAX_PATH], full[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    DWORD mypid = GetCurrentProcessId();
+    int n;
+
+    n = GetTempPathA(MAX_PATH, base);
+    if (n <= 0 || n >= MAX_PATH) return;
+    if (base[n - 1] != '\\') { lstrcatA(base, "\\"); }
+    lstrcatA(base, "psdto3d_rt\\");
+    wsprintfA(pat, "%sp*_*", base);
+    h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        DWORD pid = 0;
+        const char *p;
+        HANDLE proc;
+        int dead = 0;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        for (p = fd.cFileName + 1; *p >= '0' && *p <= '9'; p++) pid = pid * 10 + (DWORD)(*p - '0');
+        if (!pid || *p != '_' || pid == mypid) continue;
+        proc = OpenProcess(0x1000 /*PROCESS_QUERY_LIMITED_INFORMATION*/, FALSE, pid);
+        if (proc) {
+            DWORD code = 0;
+            if (GetExitCodeProcess(proc, &code) && code != 259 /*STILL_ACTIVE*/) dead = 1;
+            CloseHandle(proc);
+        } else {
+            dead = 1;                       /* 进程早没了 */
+        }
+        if (!dead) continue;
+        wsprintfA(full, "%s%s", base, fd.cFileName);
+        DeleteFileA(full);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+/* 退出清理幂等标志，DLL_PROCESS_DETACH 也要看 */
+static volatile LONG g_exit_cleaned;
+
+/* 退出时统一回收：本进程别名 + 全盘缓存目录（多开时全跳过） */
+static void cleanup_on_exit(const char *why)
+{
+    int i;
+    if (InterlockedExchange(&g_exit_cleaned, 1)) return;
+
+    if (g_rt_dev[0])    DeleteFileA(g_rt_dev);
+    if (g_rt_gxwj[0])   DeleteFileA(g_rt_gxwj);
+    if (g_rt_psdfix[0]) DeleteFileA(g_rt_psdfix);
+    cleanup_dead_rt_temp();
+
+    /* clean_all_temp_dirs 内部自带多开检测与 auto_clean_cache 开关判断 */
+    clean_all_temp_dirs(why);
+
+    if (has_other_psdto_instance()) return;
+
+    {   /* 本进程建的别名，一定要删干净 */
+        int cnt;
+        while (InterlockedExchange(&g_alias_lock, 1)) Sleep(0);
+        cnt = g_nalias_created;
+        InterlockedExchange(&g_alias_lock, 0);
+        for (i = 0; i < cnt && i < MAX_ALIAS_CREATED; i++)
+            if (g_alias_created[i][0]) DeleteFileA(g_alias_created[i]);
+    }
+}
+
 /* ================= 启动清理：别名文件 + 过大的日志 ================= */
 static void startup_cleanup(void)
 {
     static int done;
-    char log[MAX_PATH], pat[MAX_PATH], dir[MAX_PATH];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
+    char log[MAX_PATH];
     if (done) return;
     done = 1;
 
     if (g_dir[0]) {
+        HANDLE h;
         wsprintfA(log, "%s_dongle.log", g_dir);
         h = CreateFileA(log, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0, OPEN_EXISTING, 0, 0);
         if (h != INVALID_HANDLE_VALUE) {
@@ -3280,20 +4826,19 @@ static void startup_cleanup(void)
         }
     }
 
-    if (psd_find_tempdir(dir)) {
-        wsprintfA(pat, "%sok3d_ascii_*.*", dir);
-        h = FindFirstFileA(pat, &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            int n = 0;
-            do {
-                char full[MAX_PATH];
-                wsprintfA(full, "%s%s", dir, fd.cFileName);
-                if (DeleteFileA(full)) n++;
-            } while (FindNextFileA(h, &fd));
-            FindClose(h);
-            if (n) note("cleanup: 删掉 %d 个旧的别名文件", n);
-        }
-    }
+    cleanup_dead_rt_temp();
+
+    /* 每次启动都把残留的缓存目录清一遍（未加载工程时做，避开主程序写切片） */
+    if (IsBadReadPtr((void *)0x005230D0, 4) || *(int *)0x005230D0 <= 0)
+        clean_all_temp_dirs("startup");
+}
+
+static void WINAPI e_exit_process(UINT code)
+{
+    g_main_closing = 1;
+    cleanup_on_exit("ExitProcess");
+    if (o_exit_process) o_exit_process(code);
+    ExitProcess(code);
 }
 
 
@@ -3365,6 +4910,7 @@ static DWORD WINAPI load_watch(LPVOID p)
     (void)p;
     memset(seen, 0, sizeof(seen));
     static int seen_hmain = 0;
+    startup_cleanup();          /* 线程一启动就清，不等第一轮循环 */
     for (;;) {
         if (g_main_closing) {
             note("AUTO_FIX: 主窗体关闭，退出监控线程");
@@ -3372,35 +4918,47 @@ static DWORD WINAPI load_watch(LPVOID p)
         }
         if (cfg_on("arrwatch", 0, "_arrwatch.txt"))
             arrwatch_tick();
-        startup_cleanup();
         localize_dialogs();
         ensure_real_patched();
 
-        HWND hmain = FindWindowA("TForm1", NULL);
+        HWND hmain = find_own_main_window();
         if (seen_hmain && (!hmain || !IsWindow(hmain))) {
             g_main_closing = 1;
             note("AUTO_FIX: 主窗体已销毁，退出监控线程");
+            cleanup_on_exit("main_closed");
             return 0;
         }
         if (hmain) {
             seen_hmain = 1;
             /* 静默清理 cmyktiff2_real.DLL 写完 TIFF 收尾可能弹出的 Application Error 弹窗 */
             dismiss_app_error_dialog();
-            /* 仅当已有切片缓存时（已导出过 TIFF）同步启用 PSD1，防止 EReadError 跳过 0x506147 导致菜单仍灰 */
-            if (GetFileAttributesA("C:\\ok3dtemp\\vwd001.gjs") != INVALID_FILE_ATTRIBUTES) {
-                char *form = NULL;
-                if (!IsBadReadPtr((void *)0x005230B8, 4))
-                    form = *(char **)0x005230B8;
-                if (form && !IsBadReadPtr(form, 0x500)) {
-                    char *psd1 = *(char **)(form + 0x4DC);
-                    if (psd1 && !IsBadWritePtr(psd1 + 0x39, 1) && *(unsigned char *)(psd1 + 0x39) == 0) {
-                        *(unsigned char *)(psd1 + 0x39) = 1;
-                        HMENU hm = GetMenu(hmain);
-                        if (hm) {
-                            HMENU sm = GetSubMenu(hm, 1);
-                            if (sm) EnableMenuItem(sm, 17, 0);
+            /* 仅当已导入工程且存在与当前工程尺寸匹配的切片缓存时，才同步启用【输出PSD】菜单 */
+            {
+                int cur_w = 0, cur_h = 0;
+                char tdir[MAX_PATH];
+                if (!IsBadReadPtr((void *)0x005230D0, 8)) {
+                    cur_w = *(int *)0x005230D0;
+                    cur_h = *(int *)0x005230D4;
+                }
+                if (cur_w > 0 && cur_h > 0 && psd_find_tempdir(tdir) &&
+                    psd_count_views_matching(tdir, cur_w, cur_h, 1) > 0) {
+                    char *form = NULL;
+                    if (!IsBadReadPtr((void *)0x005230B8, 4))
+                        form = *(char **)0x005230B8;
+                    if (form && !IsBadReadPtr(form, 0x500)) {
+                        char *psd1 = *(char **)(form + 0x4DC);
+                        if (psd1 && !IsBadWritePtr(psd1 + 0x39, 1) && *(unsigned char *)(psd1 + 0x39) == 0) {
+                            *(unsigned char *)(psd1 + 0x39) = 1;
+                            HMENU hm = GetMenu(hmain);
+                            if (hm) {
+                                /* TForm1 顶层菜单第 0 项是空的 MDI 占位，GetSubMenu(hm,0)
+                                   永远返回 NULL。必须用 MF_BYCOMMAND + MF_ENABLED
+                                   让 Win32 自己递归定位"文件"子菜单里的命令 17。 */
+                                EnableMenuItem(hm, 17, MF_BYCOMMAND | (UINT)MF_ENABLED);
+                                DrawMenuBar(hmain);
+                            }
+                            note("LAYER_UNLOCK: 检测到匹配切片缓存(%s %dx%d)，已启用【输出PSD】菜单", tdir, cur_w, cur_h);
                         }
-                        note("LAYER_UNLOCK: 检测到切片缓存，已启用【输出PSD】菜单");
                     }
                 }
             }
@@ -3411,14 +4969,48 @@ static DWORD WINAPI load_watch(LPVOID p)
                 title[0] = 0;
                 if (SendMessageTimeoutA(hmain, WM_GETTEXT, sizeof(title), (LPARAM)title,
                                         SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &res) && title[0]) {
-                    if (strncmp(title, "Psdto3d 10", 10) == 0 && !strstr(title, "2026.11.26")) {
+                    int want_prefix = strncmp(title, "Psdto3d 10", 10) == 0 && !strstr(title, EMU_VER_NAME);
+                    int has_hash = strstr(title, "ok3d_ascii_") != 0;
+                    if (want_prefix || has_hash) {
                         char new_title[512];
-                        const char *rest = title + 10;
-                        while (*rest && (*rest == '.' || *rest == '1' || *rest == ' ')) rest++;
-                        if (*rest) {
-                            wsprintfA(new_title, "Psdto3d 10.1 (2026.11.26) - %s", rest);
+                        char rest_buf[512];
+                        const char *rest = title;
+                        if (strncmp(title, "Psdto3d 10", 10) == 0) {
+                            rest = title + 10;
+                            /* 只剥紧跟 "10" 的版本余部（... .1 / .4 / 1），到分隔符为止，
+                               文件名开头的数字（3d2.psd）必须保留 */
+                            while (*rest == '.' || (*rest >= '0' && *rest <= '9')) rest++;
+                            while (*rest == ' ' || *rest == '-' || *rest == '\t') rest++;
+                        }
+                        lstrcpynA(rest_buf, rest, 512);
+                        /* 哈希名 -> 真实文件名：标题栏不能让用户看到 ok3d_ascii_ */
+                        if (has_hash) {
+                            char fixed[512];
+                            const char *h = strstr(rest_buf, "ok3d_ascii_");
+                            int head = h ? (int)(h - rest_buf) : -1;
+                            int cut = 11;
+                            while (h && cut < 19 && h[cut] &&
+                                   ((h[cut] >= '0' && h[cut] <= '9') ||
+                                    (h[cut] >= 'A' && h[cut] <= 'F') ||
+                                    (h[cut] >= 'a' && h[cut] <= 'f'))) cut++;
+                            if (h) {
+                                lstrcpynA(fixed, rest_buf, head + 1);
+                                if (g_alias_src[0]) {
+                                    char real_name[MAX_PATH];
+                                    path_stem_copy(path_basename(g_alias_src), real_name, MAX_PATH);
+                                    lstrcatA(fixed, real_name);
+                                } else {
+                                    lstrcatA(fixed, "(PSD)");
+                                }
+                                lstrcatA(fixed, h + cut);
+                                lstrcpynA(rest_buf, fixed, 512);
+                            }
+                        }
+                        if (want_prefix) {
+                            if (rest_buf[0]) wsprintfA(new_title, "%s - %s", EMU_VER_FULL, rest_buf);
+                            else lstrcpyA(new_title, EMU_VER_FULL);
                         } else {
-                            lstrcpyA(new_title, "Psdto3d 10.1 (2026.11.26)");
+                            lstrcpynA(new_title, rest_buf, 512);
                         }
                         SendMessageTimeoutA(hmain, WM_SETTEXT, 0, (LPARAM)new_title,
                                             SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &res);
@@ -3468,21 +5060,21 @@ static DWORD WINAPI load_watch(LPVOID p)
                 } else {
                     note("NATIVE callsite bytes: %02X %02X", cs[0], cs[1]);
                 }
-                /* 保持原版按操作层级启用 PSD 导出菜单与 N7Click/N26Click 按钮守卫 (不强行修改) */
-                /* FormClose 写完配置后将 [0x5230B4] 清零而不调用 DynArrayClear，兼顾消除退出与 Finalization 报错 */
-                unsigned char *p_fc = (unsigned char *)((char *)he + 0xFF66B);
-                if (p_fc[0] == 0x6A && p_fc[1] == 0x00 && p_fc[2] == 0xB8 &&
-                    p_fc[3] == 0xB4 && p_fc[4] == 0x30 && p_fc[5] == 0x52 && p_fc[6] == 0x00 &&
-                    p_fc[23] == 0x83 && p_fc[24] == 0xC4 && p_fc[25] == 0x04) {
-                    DWORD oldp6;
-                    if (VirtualProtect(p_fc, 26, PAGE_EXECUTE_READWRITE, &oldp6)) {
-                        /* mov dword ptr [0x5230B4], 0 (10 bytes) + 16 * nop */
-                        static const unsigned char z_b4[10] = { 0xC7,0x05,0xB4,0x30,0x52,0x00,0x00,0x00,0x00,0x00 };
-                        memcpy(p_fc, z_b4, 10);
-                        memset(p_fc + 10, 0x90, 16);
-                        VirtualProtect(p_fc, 26, oldp6, &oldp6);
-                        FlushInstructionCache(GetCurrentProcess(), p_fc, 26);
-                        note("EXIT_FIX: FormClose [5230B4] := nil patched at %p", p_fc);
+                /* 0x51EE2C 已修复为安全遍历真实长度，默认不再强行清零 [0x5230B4]；保留可选开关 exit_fix */
+                if (cfg_on("exit_fix", 0, NULL)) {
+                    unsigned char *p_fc = (unsigned char *)((char *)he + 0xFF66B);
+                    if (p_fc[0] == 0x6A && p_fc[1] == 0x00 && p_fc[2] == 0xB8 &&
+                        p_fc[3] == 0xB4 && p_fc[4] == 0x30 && p_fc[5] == 0x52 && p_fc[6] == 0x00 &&
+                        p_fc[23] == 0x83 && p_fc[24] == 0xC4 && p_fc[25] == 0x04) {
+                        DWORD oldp6;
+                        if (VirtualProtect(p_fc, 26, PAGE_EXECUTE_READWRITE, &oldp6)) {
+                            static const unsigned char z_b4[10] = { 0xC7,0x05,0xB4,0x30,0x52,0x00,0x00,0x00,0x00,0x00 };
+                            memcpy(p_fc, z_b4, 10);
+                            memset(p_fc + 10, 0x90, 16);
+                            VirtualProtect(p_fc, 26, oldp6, &oldp6);
+                            FlushInstructionCache(GetCurrentProcess(), p_fc, 26);
+                            note("EXIT_FIX: FormClose [5230B4] := nil patched at %p", p_fc);
+                        }
                     }
                 }
                 writepsd_callsite_done = 1;
@@ -3643,8 +5235,11 @@ static HANDLE WINAPI e_cfa_guard(LPCSTR name, DWORD acc, DWORD share, LPSECURITY
 
 static void patch_zu06(HMODULE m)
 {
-    if (!m || g_zu06_patched) return;
-    g_zu06_patched = 1;
+    if (!m) return;
+    if (InterlockedExchange(&g_zu06_patched, 1)) return;
+    note("ZU06 patch start base=%08lX", (unsigned long)m);
+    /* 先做通用 IAT 挂钩（含暗桩防护 + Ws2_32 硬阻断 + 递归 LoadLibrary） */
+    patch_imports_by_addr_ex(m, 0);
     /* Full set (experiment A re-run on a clean temp dir): the module's device
        session must be answered end-to-end, otherwise its licence values come
        back as zero and the caller divides by zero. */
@@ -3654,7 +5249,7 @@ static void patch_zu06(HMODULE m)
         patch_slot((void *)m, 0xB43F8, (void *)e_cfa_guard, (void **)&dummy);
         note("PSD guard: zu06 CreateFileA 已挂钩");
     }
-    if (cfg_on("zu06_patch_iat", 0, "_zu06_patch_iat.txt")) {
+    if (cfg_on("zu06_patch_iat", 1, "_zu06_patch_iat.txt")) {
     patch_slot((void *)m, 0xB421C, (void *)e_cfa,    (void **)&o_cfa);
     patch_slot((void *)m, 0xB43F8, (void *)e_cfa,    (void **)&o_cfa);
     patch_slot((void *)m, 0xB43E8, (void *)e_dio,    (void **)&o_dio);
@@ -3726,6 +5321,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
     (void)hinst; (void)reserved;
     if (reason == DLL_PROCESS_ATTACH) {
         HMODULE hpin = NULL;
+        g_self_mod = (HMODULE)hinst;                    /* 记下自身，所有挂钩都跳过自己 */
         GetModuleHandleExA(0x00000004 | 0x00000001, (LPCSTR)DllMain, &hpin); /* FROM_ADDRESS | PIN */
         dongle_spy_install();
         CreateThread(NULL, 0, zu06_watch, NULL, 0, NULL);
@@ -3735,6 +5331,17 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         if (cfg_on("cn_ui", 0, "_cn_ui.txt"))
 
             CreateThread(NULL, 0, cn_ui_thread, NULL, 0, NULL);
+    } else if (reason == DLL_PROCESS_DETACH) {
+        /* 只做最轻量的 DeleteFileA：此阶段不能碰 CRT/日志/锁 */
+        if (g_rt_dev[0])    DeleteFileA(g_rt_dev);
+        if (g_rt_gxwj[0])   DeleteFileA(g_rt_gxwj);
+        if (g_rt_psdfix[0]) DeleteFileA(g_rt_psdfix);
+        if (!g_exit_cleaned) {
+            int i;
+            if (g_alias_dst[0]) DeleteFileA(g_alias_dst);
+            for (i = 0; i < g_nalias_created && i < MAX_ALIAS_CREATED; i++)
+                if (g_alias_created[i][0]) DeleteFileA(g_alias_created[i]);
+        }
     }
     return TRUE;
 }
